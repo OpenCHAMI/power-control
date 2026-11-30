@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove the `DistLocking` field from the `/health` response and the
   `PCS_DISTLOCK_TIMEOUT` setting.
 
+### Fixed
+
+- Default `init-postgres` to the latest migration instead of a hard-coded
+  version, which caused a failed downgrade on every run after the first.
+- Drop power cap tables in dependency order so downgrades below schema
+  version 4 succeeds.
+
 ## [2.13.0] - 2026-10-29
 
 ### Added

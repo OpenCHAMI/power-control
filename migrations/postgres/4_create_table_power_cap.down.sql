@@ -20,6 +20,7 @@
 -- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 -- SOFTWARE.
 
-DROP TABLE IF EXISTS power_cap_tasks;
-
+-- power_cap_operations references power_cap_tasks, so it must be dropped first.
 DROP TABLE IF EXISTS power_cap_operations;
+
+DROP TABLE IF EXISTS power_cap_tasks;

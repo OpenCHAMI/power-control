@@ -1,9 +1,16 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
 	"github.com/golang-migrate/migrate/v4"
 	db "github.com/golang-migrate/migrate/v4/database"
 	pg "github.com/golang-migrate/migrate/v4/database/postgres"
+	"github.com/golang-migrate/migrate/v4/source"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 	_ "github.com/lib/pq"
 	"github.com/sirupsen/logrus"
@@ -12,19 +19,65 @@ import (
 	"github.com/openchami/power-control/v2/internal/storage"
 )
 
-// Application and schema versioning
-const (
-	APP_VERSION    = "1"
-	SCHEMA_VERSION = 3
-	SCHEMA_STEPS   = 3
-)
+// Application versioning
+const APP_VERSION = "1"
+
+// schemaStepLatest is the --schema-step value meaning "migrate to the newest
+// migration found in the migrations directory".
+const schemaStepLatest = "latest"
 
 // schemaConfig holds the configuration for the Postgres schema initialization command
 type schemaConfig struct {
-	step         uint
+	step         string
 	forceStep    int
 	fresh        bool
 	migrationDir string
+}
+
+// latestMigrationVersion returns the highest migration version found in
+// migrationDir. Deriving this from the files, rather than a hard-coded
+// constant.
+func latestMigrationVersion(migrationDir string) (uint, error) {
+	src, err := source.Open("file://" + migrationDir)
+	if err != nil {
+		return 0, fmt.Errorf("opening migrations in %s: %w", migrationDir, err)
+	}
+	defer src.Close()
+
+	version, err := src.First()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, fmt.Errorf("no migrations found in %s", migrationDir)
+		}
+		return 0, fmt.Errorf("reading migrations in %s: %w", migrationDir, err)
+	}
+
+	for {
+		next, err := src.Next(version)
+		if errors.Is(err, os.ErrNotExist) {
+			return version, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("reading migrations in %s: %w", migrationDir, err)
+		}
+		version = next
+	}
+}
+
+// resolveTargetVersion turns a --schema-step value into a migration version.
+// It accepts "latest" (case-insensitive) or a number between 0 and latest.
+func resolveTargetVersion(step string, latest uint) (uint, error) {
+	if strings.EqualFold(step, schemaStepLatest) {
+		return latest, nil
+	}
+
+	v, err := strconv.ParseUint(step, 10, 64)
+	if err != nil || v > uint64(latest) {
+		return 0, fmt.Errorf("invalid schema-step value %q: must be %q or a number between 0 and %d",
+			step, schemaStepLatest, latest)
+	}
+
+	return uint(v), nil
 }
 
 // migrateSchema migrates the Postgres schema to the desired version.
@@ -33,14 +86,25 @@ func migrateSchema(schema *schemaConfig, postgres *storage.PostgresConfig, err e
 	lg.SetLevel(logrus.InfoLevel)
 
 	lg.Printf("init-postgres: Starting...")
-	lg.Printf("init-postgres: Version: %s, Schema Version: %d, Steps: %d, Desired Step: %d",
-		APP_VERSION, SCHEMA_VERSION, SCHEMA_STEPS, schema.step)
+
+	latest, err := latestMigrationVersion(schema.migrationDir)
+	if err != nil {
+		lg.Fatalf("ERROR: %v", err)
+	}
+
+	target, err := resolveTargetVersion(schema.step, latest)
+	if err != nil {
+		lg.Fatalf("ERROR: %v", err)
+	}
+
+	lg.Printf("init-postgres: Version: %s, Latest Schema Version: %d, Target Version: %d",
+		APP_VERSION, latest, target)
 
 	// Check vars.
-	if schema.forceStep < 0 || schema.forceStep > SCHEMA_STEPS {
+	if schema.forceStep < 0 || schema.forceStep > int(latest) {
 		if schema.forceStep != -1 {
 			// A negative value was passed (-1 is noop).
-			lg.Fatalf("db-force-step value %d out of range, should be between (inclusive) 0 and %d", schema.forceStep, SCHEMA_STEPS)
+			lg.Fatalf("schema-force-step value %d out of range, should be between (inclusive) 0 and %d", schema.forceStep, latest)
 		}
 	}
 
@@ -127,26 +191,18 @@ func migrateSchema(schema *schemaConfig, postgres *storage.PostgresConfig, err e
 		lg.Printf("Forcing current version to clear dirty flag succeeded")
 	}
 
-	if noVersion {
-		// Fresh installation, migrate from start to finish.
-		lg.Printf("Migration: Initial install, calling Up()")
-		err = m.Up()
-		if err == migrate.ErrNoChange {
-			lg.Printf("Migration: Up(): No changes applied (none needed)")
-		} else if err != nil {
-			lg.Fatalf("ERROR: Migration: Up() failed: %v", err)
-		} else {
-			lg.Printf("Migration: Up() succeeded")
-		}
-	} else if version != schema.step {
-		// Current version does not match user-specified version.
+	if noVersion || version != target {
+		// Fresh install, or current version does not match the target version.
 		// Migrate up or down from current version to target version.
-		if version < uint(schema.step) {
-			lg.Printf("Migration: DB at version %d, target version %d; upgrading", version, schema.step)
-		} else {
-			lg.Printf("Migration: DB at version %d, target version %d; downgrading", version, schema.step)
+		switch {
+		case noVersion:
+			lg.Printf("Migration: Initial install, target version %d", target)
+		case version < target:
+			lg.Printf("Migration: DB at version %d, target version %d; upgrading", version, target)
+		default:
+			lg.Printf("Migration: DB at version %d, target version %d; downgrading", version, target)
 		}
-		err = m.Migrate(schema.step)
+		err = m.Migrate(target)
 		if err == migrate.ErrNoChange {
 			lg.Printf("Migration: No changes applied (none needed)")
 		} else if err != nil {
