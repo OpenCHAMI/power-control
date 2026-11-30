@@ -3,9 +3,10 @@
 package storage
 
 import (
+	"slices"
+
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/google/uuid"
-	"golang.org/x/exp/slices"
 
 	"github.com/openchami/power-control/v2/internal/model"
 )
