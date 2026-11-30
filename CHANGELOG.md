@@ -8,19 +8,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Removed
+## [2.15.0] - 2026-11-30
 
-- Remove the separate distributed lock provider. Power status master election
-  is now handled atomically by the storage backend.
-- Remove the `DistLocking` field from the `/health` response and the
-  `PCS_DISTLOCK_TIMEOUT` setting.
+### Changed
+
+- Update Go module and CI tool dependencies.
 
 ### Fixed
 
 - Default `init-postgres` to the latest migration instead of a hard-coded
   version, which caused a failed downgrade on every run after the first.
 - Drop power cap tables in dependency order so downgrades below schema
-  version 4 succeeds.
+  version 4 succeed.
+
+## [2.14.0] - 2026-11-24
+
+### Added
+
+- Add optional JAWS PDU outlet monitoring, enabled with `JAWS_MONITOR`, with
+  `JAWS_MONITOR_INTERVAL` and `JAWS_INSECURE_SKIP_VERIFY` settings. Outlets
+  that cannot be reached are marked unavailable.
+
+### Changed
+
+- Track pending component state changes in memory until SMD accepts them,
+  retrying failed SMD updates on later monitor cycles.
+- Replace the external TRS library with a simplified local package.
+- Update Go module, container image, and CI tool dependencies.
+
+### Fixed
+
+- Preserve cached power metadata when SMD refreshes fail or return invalid
+  responses.
+- Initialize HTTP clients with CA trust before starting workers to prevent TLS
+  configuration races, CA updates require a restart
+  ([#76](https://github.com/OpenCHAMI/power-control/issues/76)).
+
+### Security
+
+- Update `go-jose` and OpenTelemetry trace modules to address security
+  advisories.
 
 ## [2.13.0] - 2026-10-29
 
@@ -51,15 +78,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fail startup when a configured JWKS endpoint cannot supply verification keys,
   instead of continuing with authentication disabled.
-
-### Fixed
-
-- Preserve cached power metadata when SMD refreshes fail or return invalid responses.
-
-### Fixed
-
-- Initialize HTTP clients with CA trust before starting workers to prevent TLS
-  configuration races, CA updates require a restart ([#76](https://github.com/OpenCHAMI/power-control/issues/76)).
 
 ## [2.12.2] - 2026-10-08
 
