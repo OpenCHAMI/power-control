@@ -37,6 +37,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
@@ -751,6 +752,7 @@ func doTransition(transitionID uuid.UUID) {
 		trsTaskMap := make(map[uuid.UUID]*TransitionComponent)
 		trsTaskList := GLOB.RFTloc.CreateTaskList(GLOB.BaseTRSTask, len(compList))
 		trsTaskIdx := 0
+		urlBuilder := endpoint.URLBuilder{}
 		for _, comp := range compList {
 			if comp.Task.Status == model.TransitionTaskStatusFailed {
 				continue
@@ -777,6 +779,20 @@ func doTransition(transitionID uuid.UUID) {
 				continue
 			}
 
+			actionURL, err := urlBuilder.BuildString(comp.HSMData.RfFQDN, comp.HSMData.PowerActionURI)
+			if err != nil {
+				comp.Task.Status = model.TransitionTaskStatusFailed
+				comp.Task.StatusDesc = "Failed to construct power action URL"
+				comp.Task.Error = err.Error()
+				depErrMsg := fmt.Sprintf("Failed to apply transition, %s, to dependency, %s.", powerAction, comp.Task.Xname)
+				failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+				err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+				if err != nil {
+					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				}
+				continue
+			}
+
 			comp.Task.StatusDesc = "Applying transition, " + powerAction
 			comp.Task.State = model.TaskState_Sending
 			comp.Task.Operation = powerActionOp
@@ -787,7 +803,7 @@ func doTransition(transitionID uuid.UUID) {
 			if isJawsURI(comp.HSMData.PowerActionURI) {
 				method = "PATCH"
 			}
-			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, "https://"+comp.HSMData.RfFQDN+comp.HSMData.PowerActionURI, bytes.NewBuffer([]byte(payload)))
+			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, actionURL, bytes.NewBuffer([]byte(payload)))
 			trsTaskList[trsTaskIdx].Request.Header.Set("Content-Type", "application/json")
 			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", GLOB.BaseTRSTask.ServiceName)
 			// Vault enabled?

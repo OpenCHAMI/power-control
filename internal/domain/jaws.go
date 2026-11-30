@@ -41,6 +41,7 @@ import (
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/sirupsen/logrus"
 
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/logger"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 )
@@ -212,7 +213,7 @@ func JawsLoad(xname string, FQDN string, authUser string, authPass string) {
 	var req *retryablehttp.Request
 
 	// jaws/monitor/outlets
-	jurl, err := url.Parse("https://" + FQDN + "/jaws/monitor/outlets")
+	jurl, err := endpoint.URLBuilder{}.Build(FQDN, "/jaws/monitor/outlets")
 	if err != nil {
 		logger.Log.Error(err)
 		markUnavailable(err.Error())

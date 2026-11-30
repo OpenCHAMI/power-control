@@ -40,6 +40,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	pcshsm "github.com/openchami/power-control/v2/internal/hsm"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -466,7 +467,6 @@ func getStatusCode(tp *taskrun.HttpTask) int {
 
 // Fetch actual hardware status from hardware.
 func getHWStatesFromHW() error {
-	var url string
 	var rspErr error
 	var powerState pcsmodel.PowerStateFilter
 
@@ -517,6 +517,7 @@ func getHWStatesFromHW() error {
 	taskList := tloc.CreateTaskList(&sourceTL, len(hwStateMap))
 	activeTasks := 0
 	taskIX := 0
+	urlBuilder := endpoint.URLBuilder{}
 
 	hwStateMapLock.RLock()
 	for k, v := range hwStateMap { //key is component XName, val is HSM RF EP info
@@ -552,9 +553,12 @@ func getHWStatesFromHW() error {
 			} else if isJawsURI(v.HSMData.PowerStatusURI) && JawsMonitorEnabled() {
 				taskList[taskIX].Ignore = true
 				taskIX++
+			} else if statusURL, err := urlBuilder.BuildString(v.HSMData.RfFQDN, v.HSMData.PowerStatusURI); err != nil {
+				glogger.Warnf("%s: Unable to build power status URL for %s: %v", fname, k, err)
+				taskList[taskIX].Ignore = true
+				taskIX++
 			} else {
-				url = "https://" + v.HSMData.RfFQDN + v.HSMData.PowerStatusURI
-				taskList[taskIX].Request, _ = http.NewRequest(http.MethodGet, url, nil)
+				taskList[taskIX].Request, _ = http.NewRequest(http.MethodGet, statusURL, nil)
 				taskList[taskIX].Request.SetBasicAuth(v.BmcUsername, v.BmcPassword)
 				taskList[taskIX].Request.Header.Set("Accept", "*/*")
 
