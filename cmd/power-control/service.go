@@ -93,6 +93,7 @@ type pcsConfig struct {
 	jawsMonitor            bool
 	jawsMonitorInterval    int
 	jawsInsecureSkipVerify bool
+	endpointScheme         string
 }
 
 // etcdConfig holds the configuration for the ETCD storage (if that is used).
@@ -118,8 +119,14 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 		return fmt.Errorf("set JAWS_INSECURE_SKIP_VERIFY: %w", err)
 	}
 
+	scheme, err := endpoint.ParseScheme(pcs.endpointScheme)
+	if err != nil {
+		return fmt.Errorf("invalid endpoint-scheme: %w", err)
+	}
+	logger.Log.Infof("Using endpoint URL scheme: %s", scheme)
+	urlBuilder := endpoint.NewURLBuilder(scheme)
+
 	var authentication auth.Auth
-	var err error
 	switch pcs.authProvider {
 	case authProviderJWKS:
 		jwksURL := pcs.jwksURL
@@ -135,8 +142,6 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 	if err != nil {
 		return err
 	}
-	// Endpoint URL settings will come from pcsConfig; defaults for now.
-	urlBuilder := endpoint.URLBuilder{}
 	router := api.NewRouter(authentication, urlBuilder)
 
 	var smdTokenSource oauth2.TokenSource

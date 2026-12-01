@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/openchami/power-control/v2/internal/auth"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/storage"
 )
 
@@ -111,6 +112,8 @@ func createRootCommand(pcs *pcsConfig, etcd *etcdConfig, postgres *storage.Postg
 
 	rootCommand.Flags().IntVar(&pcs.maxNumCompleted, "max-num-completed", defaultMaxNumCompleted, "Maximum number of completed records to keep.")
 	rootCommand.Flags().IntVar(&pcs.expireTimeMins, "expire-time-mins", defaultExpireTimeMins, "The time, in mins, to keep completed records.")
+
+	rootCommand.Flags().StringVar(&pcs.endpointScheme, "endpoint-scheme", string(endpoint.DefaultScheme), "URL scheme for requests to hardware endpoints (BMCs and PDU controllers): https or http")
 
 	rootCommand.Flags().BoolVar(&pcs.jawsMonitor, "jaws-monitor", false, "Enable JAWS PDU monitoring")
 	rootCommand.Flags().IntVar(&pcs.jawsMonitorInterval, "jaws-monitor-interval", 30, "Interval in seconds between JAWS PDU monitoring polls")
