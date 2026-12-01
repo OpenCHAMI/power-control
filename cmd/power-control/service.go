@@ -160,7 +160,7 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 	if smdTokenSource != nil {
 		logger.Log.Infof("Configuring SMD client with %s", pcs.smdAuthProvider)
 	}
-	_, smdClient, err := initHTTPClients(caURI, tlocRF, smdTokenSource)
+	_, smdClient, err := initHTTPClients(caURI, tlocRF, smdTokenSource, logger.Log)
 	if err != nil {
 		return err
 	}
