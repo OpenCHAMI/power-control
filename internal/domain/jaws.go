@@ -203,7 +203,7 @@ func JawsMonitorEnabled() bool {
 }
 
 // Load JAWS outlets and store
-func JawsLoad(xname string, FQDN string, authUser string, authPass string) {
+func JawsLoad(xname string, FQDN string, authUser string, authPass string, urlBuilder endpoint.URLBuilder) {
 	timeout := 20
 	client := jawsHTTPClient()
 	markUnavailable := func(reason string) {
@@ -213,7 +213,7 @@ func JawsLoad(xname string, FQDN string, authUser string, authPass string) {
 	var req *retryablehttp.Request
 
 	// jaws/monitor/outlets
-	jurl, err := endpoint.URLBuilder{}.Build(FQDN, "/jaws/monitor/outlets")
+	jurl, err := urlBuilder.Build(FQDN, "/jaws/monitor/outlets")
 	if err != nil {
 		logger.Log.Error(err)
 		markUnavailable(err.Error())
@@ -339,7 +339,7 @@ func isJawsURI(uri string) bool {
 }
 
 // JAWS loop to monitor PDUs
-func JawsMonitor(looptime int) {
+func JawsMonitor(looptime int, urlBuilder endpoint.URLBuilder) {
 	logger.Log.Info("In JAWS Monitor")
 	if looptime <= 0 {
 		looptime = 20
@@ -388,7 +388,7 @@ func JawsMonitor(looptime int) {
 					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Unable to get credentials for " + pdu.xname)
 				}
 			}
-			JawsLoad(pdu.xname, pdu.fqdn, user, pw)
+			JawsLoad(pdu.xname, pdu.fqdn, user, pw, urlBuilder)
 		}
 		// Wait for a bit
 		time.Sleep(time.Duration(looptime) * time.Second)

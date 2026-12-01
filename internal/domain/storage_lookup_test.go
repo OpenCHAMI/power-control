@@ -9,6 +9,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
@@ -69,8 +70,8 @@ func TestMissingEntitiesAndStorageErrors(t *testing.T) {
 			}
 
 			// Missing records or failed reads must stop workers before generating tasks.
-			require.NotPanics(t, func() { doTransition(id) })
-			require.NotPanics(t, func() { doPowerCapTask(id) })
+			require.NotPanics(t, func() { doTransition(id, endpoint.URLBuilder{}) })
+			require.NotPanics(t, func() { doPowerCapTask(id, endpoint.URLBuilder{}) })
 
 			supplies := getPowerSupplies(&hsm.HsmData{PoweredBy: []string{"x0m0p0v1"}})
 			require.Len(t, supplies, 1)

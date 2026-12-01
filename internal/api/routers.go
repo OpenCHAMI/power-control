@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/openchami/power-control/v2/internal/auth"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/logger"
 
 	"github.com/go-chi/chi/v5"
@@ -79,7 +80,8 @@ func Logger(inner http.Handler, name string) http.Handler {
 }
 
 // NewRouter registers public and protected routes with request logging.
-func NewRouter(authentication auth.Auth) *chi.Mux {
+// urlBuilder is used to build endpoint URLs for operations the API starts.
+func NewRouter(authentication auth.Auth, urlBuilder endpoint.URLBuilder) *chi.Mux {
 	router := chi.NewRouter()
 	// Setup logger
 	zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
@@ -90,14 +92,14 @@ func NewRouter(authentication auth.Auth) *chi.Mux {
 	router.Use(openchami_logger.OpenCHAMILogger(logger))
 
 	protected := router.With(authentication.Wrap)
-	registerRoutes(router, protected)
+	registerRoutes(router, protected, urlBuilder)
 	RegisterPProfHandlers(router)
 
 	return router
 }
 
-func registerRoutes(public, protected chi.Router) {
-	for _, route := range protectedRoutes {
+func registerRoutes(public, protected chi.Router, urlBuilder endpoint.URLBuilder) {
+	for _, route := range protectedRoutes(urlBuilder) {
 		handler := Logger(route.HandlerFunc, route.Name)
 		protected.Method(route.Method, route.Pattern, handler)
 		protected.Method(route.Method, "/v1"+route.Pattern, handler)
@@ -115,77 +117,82 @@ func registerRoutes(public, protected chi.Router) {
 	}
 }
 
-var protectedRoutes = Routes{
-	Route{
-		"Index",
-		"GET",
-		"/",
-		Index,
-	},
-	// Transitions
-	Route{
-		"GetTransitions",
-		strings.ToUpper("get"),
-		"/transitions",
-		GetTransitions,
-	},
-	Route{
-		"CreateTransition",
-		strings.ToUpper("post"),
-		"/transitions",
-		CreateTransition,
-	},
-	Route{
-		"GetTransitionID",
-		strings.ToUpper("get"),
-		"/transitions/{transitionID}",
-		GetTransitions,
-	},
-	Route{
-		"AbortTransitionID",
-		strings.ToUpper("delete"),
-		"/transitions/{transitionID}",
-		AbortTransitionID,
-	},
-	// Power Status
-	Route{
-		"GetPowerStatus",
-		strings.ToUpper("get"),
-		"/power-status",
-		GetPowerStatus,
-	},
-	Route{
-		"PostPowerStatus",
-		strings.ToUpper("post"),
-		"/power-status",
-		PostPowerStatus,
-	},
-	// Power Cap
-	Route{
-		"SnapshotPowerCap",
-		strings.ToUpper("post"),
-		"/power-cap/snapshot",
-		SnapshotPowerCap,
-	},
-	Route{
-		"PatchPowerCap",
-		strings.ToUpper("patch"),
-		"/power-cap",
-		PatchPowerCap,
-	},
-	Route{
-		"GetPowerCap",
-		strings.ToUpper("get"),
-		"/power-cap",
-		GetPowerCap,
-	},
-	Route{
-		"GetPowerCapQuery",
-		strings.ToUpper("get"),
-		"/power-cap/{taskID}",
-		GetPowerCapQuery,
-	},
+// protectedRoutes returns the routes that require authentication. Handlers
+// that start operations against BMCs are given urlBuilder.
+func protectedRoutes(urlBuilder endpoint.URLBuilder) Routes {
+	return Routes{
+		Route{
+			"Index",
+			"GET",
+			"/",
+			Index,
+		},
+		// Transitions
+		Route{
+			"GetTransitions",
+			strings.ToUpper("get"),
+			"/transitions",
+			GetTransitions,
+		},
+		Route{
+			"CreateTransition",
+			strings.ToUpper("post"),
+			"/transitions",
+			CreateTransition(urlBuilder),
+		},
+		Route{
+			"GetTransitionID",
+			strings.ToUpper("get"),
+			"/transitions/{transitionID}",
+			GetTransitions,
+		},
+		Route{
+			"AbortTransitionID",
+			strings.ToUpper("delete"),
+			"/transitions/{transitionID}",
+			AbortTransitionID,
+		},
+		// Power Status
+		Route{
+			"GetPowerStatus",
+			strings.ToUpper("get"),
+			"/power-status",
+			GetPowerStatus,
+		},
+		Route{
+			"PostPowerStatus",
+			strings.ToUpper("post"),
+			"/power-status",
+			PostPowerStatus,
+		},
+		// Power Cap
+		Route{
+			"SnapshotPowerCap",
+			strings.ToUpper("post"),
+			"/power-cap/snapshot",
+			SnapshotPowerCap(urlBuilder),
+		},
+		Route{
+			"PatchPowerCap",
+			strings.ToUpper("patch"),
+			"/power-cap",
+			PatchPowerCap(urlBuilder),
+		},
+		Route{
+			"GetPowerCap",
+			strings.ToUpper("get"),
+			"/power-cap",
+			GetPowerCap,
+		},
+		Route{
+			"GetPowerCapQuery",
+			strings.ToUpper("get"),
+			"/power-cap/{taskID}",
+			GetPowerCapQuery,
+		},
+	}
 }
+
 var publicRoutes = Routes{
 	Route{
 		"GetLiveness",

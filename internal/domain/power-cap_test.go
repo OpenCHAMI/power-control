@@ -37,6 +37,7 @@ import (
 
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
 
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
@@ -75,7 +76,7 @@ func TestDoPowerCapTask(t *testing.T) {
 		return
 	}
 
-	doPowerCapTask(task.TaskID)
+	doPowerCapTask(task.TaskID, endpoint.URLBuilder{})
 
 	pb := GetPowerCapQuery(task.TaskID)
 	if pb.IsError {
@@ -124,7 +125,7 @@ func TestDoPowerCapTask(t *testing.T) {
 		return
 	}
 
-	doPowerCapTask(task2.TaskID)
+	doPowerCapTask(task2.TaskID, endpoint.URLBuilder{})
 
 	pb2 := GetPowerCapQuery(task2.TaskID)
 	if pb2.IsError {

@@ -42,6 +42,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
@@ -276,7 +277,7 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 	t = suite.T()
 
 	//First initialize the power monitor
-	err := PowerStatusMonitorInit(&domGlb, tlogger, (5 * time.Second), 30, 3, 100, 2)
+	err := PowerStatusMonitorInit(&domGlb, tlogger, (5 * time.Second), 30, 3, 100, 2, endpoint.URLBuilder{})
 	suite.Assert().Equal(nil, err, "PowerStatusMonitorInit() error: %v", err)
 
 	//Wait a while for the internal componant map to get updated.
@@ -722,8 +723,8 @@ func TestPendingSMDUpdateFromJawsBetweenSweeps(t *testing.T) {
 	})
 	t.Cleanup(func() { client.HTTPClient.Transport = transport })
 
-	JawsLoad("x0m0", "pdu.example", "", "")
-	JawsLoad("x0m0", "pdu.example", "", "")
+	JawsLoad("x0m0", "pdu.example", "", "", endpoint.URLBuilder{})
+	JawsLoad("x0m0", "pdu.example", "", "", endpoint.URLBuilder{})
 	require.NoError(t, flushPendingSmdPowerStates())
 	require.NoError(t, flushPendingSmdPowerStates())
 	require.Equal(t, []string{"off"}, states)

@@ -33,6 +33,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/domain"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 )
@@ -44,127 +45,131 @@ import (
 // That is the responsibility of the domain layer.
 
 // SnapshotPowerCap - creates a power cap snapshot for an array of xnames
-func SnapshotPowerCap(w http.ResponseWriter, req *http.Request) {
-	var pb model.Passback
-	var parameters model.PowerCapSnapshotParameter
-	if req.Body != nil {
-		body, err := io.ReadAll(req.Body)
+func SnapshotPowerCap(urlBuilder endpoint.URLBuilder) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		var pb model.Passback
+		var parameters model.PowerCapSnapshotParameter
+		if req.Body != nil {
+			body, err := io.ReadAll(req.Body)
 
-		base.DrainAndCloseRequestBody(req)
+			base.DrainAndCloseRequestBody(req)
 
-		logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
+			logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
 
-		if err != nil {
-			pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
-			WriteHeaders(w, pb)
-			return
-		}
+			if err != nil {
+				pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
+				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+				WriteHeaders(w, pb)
+				return
+			}
 
-		err = json.Unmarshal(body, &parameters)
-		if err != nil {
+			err = json.Unmarshal(body, &parameters)
+			if err != nil {
+				pb = model.BuildErrorPassback(http.StatusBadRequest, err)
+				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+				WriteHeaders(w, pb)
+				return
+			}
+
+			if len(parameters.Xnames) == 0 {
+				err := errors.New("Xname list is empty. A list of xnames is required")
+				pb = model.BuildErrorPassback(http.StatusBadRequest, err)
+				logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Empty xname list")
+				WriteHeaders(w, pb)
+				return
+			}
+		} else {
+			err := errors.New("empty body not allowed")
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
 			WriteHeaders(w, pb)
 			return
 		}
 
-		if len(parameters.Xnames) == 0 {
-			err := errors.New("Xname list is empty. A list of xnames is required")
-			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Empty xname list")
+		//Call the domain logic to do something!
+		pb = domain.SnapshotPowerCap(parameters, urlBuilder)
+
+		if pb.IsError == false {
+			location := "../power-cap/" + (pb.Obj.(model.PowerCapTaskCreation).TaskID.String())
+
+			WriteHeadersWithLocation(w, pb, location)
+		} else {
 			WriteHeaders(w, pb)
-			return
 		}
-	} else {
-		err := errors.New("empty body not allowed")
-		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
-		WriteHeaders(w, pb)
 		return
 	}
-
-	//Call the domain logic to do something!
-	pb = domain.SnapshotPowerCap(parameters)
-
-	if pb.IsError == false {
-		location := "../power-cap/" + (pb.Obj.(model.PowerCapTaskCreation).TaskID.String())
-
-		WriteHeadersWithLocation(w, pb, location)
-	} else {
-		WriteHeaders(w, pb)
-	}
-	return
 }
 
 // PatchPowerCap - Patch power-cap values
-func PatchPowerCap(w http.ResponseWriter, req *http.Request) {
-	var pb model.Passback
-	var parameters model.PowerCapPatchParameter
-	if req.Body != nil {
-		body, err := io.ReadAll(req.Body)
+func PatchPowerCap(urlBuilder endpoint.URLBuilder) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		var pb model.Passback
+		var parameters model.PowerCapPatchParameter
+		if req.Body != nil {
+			body, err := io.ReadAll(req.Body)
 
-		base.DrainAndCloseRequestBody(req)
+			base.DrainAndCloseRequestBody(req)
 
-		logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
+			logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
 
-		if err != nil {
-			pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
-			WriteHeaders(w, pb)
-			return
-		}
+			if err != nil {
+				pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
+				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+				WriteHeaders(w, pb)
+				return
+			}
 
-		err = json.Unmarshal(body, &parameters)
-		if err != nil {
+			err = json.Unmarshal(body, &parameters)
+			if err != nil {
+				pb = model.BuildErrorPassback(http.StatusBadRequest, err)
+				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+				WriteHeaders(w, pb)
+				return
+			}
+		} else {
+			err := errors.New("empty body not allowed")
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
 			WriteHeaders(w, pb)
 			return
 		}
-	} else {
-		err := errors.New("empty body not allowed")
-		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
-		WriteHeaders(w, pb)
-		return
-	}
 
-	var badCtls []string
-	for _, comp := range parameters.Components {
-		isBad := false
-		for _, ctl := range comp.Controls {
-			if ctl.Name == "" || ctl.Value < 0 {
-				isBad = true
+		var badCtls []string
+		for _, comp := range parameters.Components {
+			isBad := false
+			for _, ctl := range comp.Controls {
+				if ctl.Name == "" || ctl.Value < 0 {
+					isBad = true
+				}
+			}
+			if isBad {
+				badCtls = append(badCtls, comp.Xname)
 			}
 		}
-		if isBad {
-			badCtls = append(badCtls, comp.Xname)
+		if len(badCtls) > 0 {
+			errormsg := "Invalid control parameters for xnames detected "
+			for _, xname := range badCtls {
+				errormsg += xname + " "
+			}
+			err := errors.New(errormsg)
+			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
+			logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode, "xnames": badCtls}).Error("Invalid control parameters for xnames detected")
+			WriteHeaders(w, pb)
+			return
 		}
-	}
-	if len(badCtls) > 0 {
-		errormsg := "Invalid control parameters for xnames detected "
-		for _, xname := range badCtls {
-			errormsg += xname + " "
+
+		//Call the domain logic to do something!
+		pb = domain.PatchPowerCap(parameters, urlBuilder)
+
+		if pb.IsError == false {
+			location := "../power-cap/" + (pb.Obj.(model.PowerCapTaskCreation).TaskID.String())
+
+			WriteHeadersWithLocation(w, pb, location)
+		} else {
+			WriteHeaders(w, pb)
 		}
-		err := errors.New(errormsg)
-		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode, "xnames": badCtls}).Error("Invalid control parameters for xnames detected")
-		WriteHeaders(w, pb)
 		return
 	}
-
-	//Call the domain logic to do something!
-	pb = domain.PatchPowerCap(parameters)
-
-	if pb.IsError == false {
-		location := "../power-cap/" + (pb.Obj.(model.PowerCapTaskCreation).TaskID.String())
-
-		WriteHeadersWithLocation(w, pb, location)
-	} else {
-		WriteHeaders(w, pb)
-	}
-	return
 }
 
 // GetPowerCap - Get PowerCap tasks array

@@ -190,7 +190,7 @@ type PowerMetric struct {
 ///////////////////////////
 
 // Start a power cap snapshot task
-func SnapshotPowerCap(parameters model.PowerCapSnapshotParameter) (pb model.Passback) {
+func SnapshotPowerCap(parameters model.PowerCapSnapshotParameter, urlBuilder endpoint.URLBuilder) (pb model.Passback) {
 
 	// Create task
 	task := model.NewPowerCapSnapshotTask(parameters, GLOB.ExpireTimeMins)
@@ -204,7 +204,7 @@ func SnapshotPowerCap(parameters model.PowerCapSnapshotParameter) (pb model.Pass
 	}
 
 	// Start task
-	go doPowerCapTask(task.TaskID)
+	go doPowerCapTask(task.TaskID, urlBuilder)
 
 	rsp := model.PowerCapTaskCreation{
 		TaskID: task.TaskID,
@@ -214,7 +214,7 @@ func SnapshotPowerCap(parameters model.PowerCapSnapshotParameter) (pb model.Pass
 }
 
 // Start a power cap patch task for setting power limits for nodes.
-func PatchPowerCap(parameters model.PowerCapPatchParameter) (pb model.Passback) {
+func PatchPowerCap(parameters model.PowerCapPatchParameter, urlBuilder endpoint.URLBuilder) (pb model.Passback) {
 	// Create task
 	task := model.NewPowerCapPatchTask(parameters, GLOB.ExpireTimeMins)
 
@@ -227,7 +227,7 @@ func PatchPowerCap(parameters model.PowerCapPatchParameter) (pb model.Passback) 
 	}
 
 	// Start task
-	go doPowerCapTask(task.TaskID)
+	go doPowerCapTask(task.TaskID, urlBuilder)
 
 	rsp := model.PowerCapTaskCreation{
 		TaskID: task.TaskID,
@@ -382,7 +382,7 @@ func buildPowerCapResponse(task model.PowerCapTask, ops []model.PowerCapOperatio
 }
 
 // Main worker function for executing power capping tasks.
-func doPowerCapTask(taskID uuid.UUID) {
+func doPowerCapTask(taskID uuid.UUID, urlBuilder endpoint.URLBuilder) {
 	var err error
 	var taskIsPatch bool
 	var xnames []string
@@ -683,7 +683,6 @@ func doPowerCapTask(taskID uuid.UUID) {
 	trsTaskMap := make(map[uuid.UUID]model.PowerCapOperation)
 	trsTaskList := GLOB.RFTloc.CreateTaskList(GLOB.BaseTRSTask, len(goodOps))
 	trsTaskIdx := 0
-	urlBuilder := endpoint.URLBuilder{}
 	for _, op := range goodOps {
 		method := http.MethodGet
 		uri := op.PowerCapURI

@@ -21,6 +21,7 @@ import (
 	"github.com/openchami/power-control/v2/internal/auth"
 	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/domain"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -134,7 +135,9 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 	if err != nil {
 		return err
 	}
-	router := api.NewRouter(authentication)
+	// Endpoint URL settings will come from pcsConfig; defaults for now.
+	urlBuilder := endpoint.URLBuilder{}
+	router := api.NewRouter(authentication, urlBuilder)
 
 	var smdTokenSource oauth2.TokenSource
 	switch pcs.smdAuthProvider {
@@ -446,7 +449,7 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 	}
 	domain.PowerStatusMonitorInit(&domainGlobals,
 		logger.Log, (time.Duration(pwrSampleInterval) * time.Second),
-		statusTimeout, statusHttpRetries, maxIdleConns, maxIdleConnsPerHost)
+		statusTimeout, statusHttpRetries, maxIdleConns, maxIdleConnsPerHost, urlBuilder)
 
 	// Start up Monitoring of JAWS PDU devices
 	if domain.JawsMonitorEnabled() {
@@ -457,12 +460,12 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 			jawsMonitorInterval = 30
 		}
 		logger.Log.Infof("Using JAWS_MONITOR_INTERVAL: %v", jawsMonitorInterval)
-		go domain.JawsMonitor(jawsMonitorInterval)
+		go domain.JawsMonitor(jawsMonitorInterval, urlBuilder)
 	} else {
 		logger.Log.Infof("JAWS Monitoring set to False")
 	}
 
-	domain.StartRecordsReaper()
+	domain.StartRecordsReaper(urlBuilder)
 
 	///////////////////////////////
 	//SIGNAL HANDLING -- //TODO does this need to move up ^ so it happens sooner?

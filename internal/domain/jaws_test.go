@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/logger"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 )
@@ -109,7 +110,7 @@ func TestJawsLoadMarksOutletsUnavailableOnPollFailure(t *testing.T) {
 				},
 			}
 
-			JawsLoad("x0m0", "pdu.example", "", "")
+			JawsLoad("x0m0", "pdu.example", "", "", endpoint.URLBuilder{})
 
 			require.Equal(t, "undefined", hwStateMap["x0m0p0v1"].PSComp.PowerState)
 			require.Equal(t, "unavailable", hwStateMap["x0m0p0v1"].PSComp.ManagementState)

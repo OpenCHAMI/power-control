@@ -30,6 +30,7 @@ import (
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -85,7 +86,7 @@ func (g *DOMAIN_GLOBALS) NewGlobals(base *taskrun.HttpTask,
 
 // Periodically runs functions to prune expired transitions and power-capping
 // records and restart abandoned transitions.
-func StartRecordsReaper() {
+func StartRecordsReaper(urlBuilder endpoint.URLBuilder) {
 	go func() {
 		logger.Log.Debug("Starting records reaper.")
 		ticker := time.NewTicker(60 * time.Second)
@@ -93,7 +94,7 @@ func StartRecordsReaper() {
 		for {
 			select {
 			case <-ticker.C:
-				transitionsReaper()
+				transitionsReaper(urlBuilder)
 				powerCapReaper()
 			}
 		}
