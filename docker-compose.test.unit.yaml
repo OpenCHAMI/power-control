@@ -30,7 +30,7 @@ services:
     networks:
       - pcs
   dummy:
-    image: docker.io/alpine:3.24
+    image: docker.io/alpine:3.25
     depends_on:
       etcd:
         condition: service_healthy
