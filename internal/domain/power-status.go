@@ -40,6 +40,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	pcshsm "github.com/openchami/power-control/v2/internal/hsm"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -118,7 +119,8 @@ func PowerStatusMonitorInit(domGlb *DOMAIN_GLOBALS,
 	statusTimeoutOverride int,
 	httpRetriesOverride int,
 	maxIdleConnsOverride int,
-	maxIdleConnsPerHostOverride int) error {
+	maxIdleConnsPerHostOverride int,
+	urlBuilder endpoint.URLBuilder) error {
 
 	if loggerIn == nil {
 		glogger = logrus.New()
@@ -156,7 +158,7 @@ func PowerStatusMonitorInit(domGlb *DOMAIN_GLOBALS,
 	maxIdleConns = maxIdleConnsOverride
 	maxIdleConnsPerHost = maxIdleConnsPerHostOverride
 
-	go monitorHW()
+	go monitorHW(urlBuilder)
 	return nil
 }
 
@@ -465,8 +467,7 @@ func getStatusCode(tp *taskrun.HttpTask) int {
 }
 
 // Fetch actual hardware status from hardware.
-func getHWStatesFromHW() error {
-	var url string
+func getHWStatesFromHW(urlBuilder endpoint.URLBuilder) error {
 	var rspErr error
 	var powerState pcsmodel.PowerStateFilter
 
@@ -552,9 +553,12 @@ func getHWStatesFromHW() error {
 			} else if isJawsURI(v.HSMData.PowerStatusURI) && JawsMonitorEnabled() {
 				taskList[taskIX].Ignore = true
 				taskIX++
+			} else if statusURL, err := urlBuilder.BuildString(v.HSMData.RfFQDN, v.HSMData.PowerStatusURI); err != nil {
+				glogger.Warnf("%s: Unable to build power status URL for %s: %v", fname, k, err)
+				taskList[taskIX].Ignore = true
+				taskIX++
 			} else {
-				url = "https://" + v.HSMData.RfFQDN + v.HSMData.PowerStatusURI
-				taskList[taskIX].Request, _ = http.NewRequest(http.MethodGet, url, nil)
+				taskList[taskIX].Request, _ = http.NewRequest(http.MethodGet, statusURL, nil)
 				taskList[taskIX].Request.SetBasicAuth(v.BmcUsername, v.BmcPassword)
 				taskList[taskIX].Request.Header.Set("Accept", "*/*")
 
@@ -863,7 +867,7 @@ func getHWStatesFromHW() error {
 // Since we are using TRS that should be OK -- small systems thread off the
 // work, large systems will use remote/worker mode which will shard things for
 // us.
-func monitorHW() {
+func monitorHW(urlBuilder endpoint.URLBuilder) {
 	//Make sure we only start this thread once.
 
 	if pstateMonitorRunning {
@@ -896,7 +900,7 @@ func monitorHW() {
 		} else {
 			//Update the current power states of all components in the component
 			//map by reading the actual hardware.
-			if err = getHWStatesFromHW(); err != nil {
+			if err = getHWStatesFromHW(urlBuilder); err != nil {
 				glogger.Errorf("ERROR getting HW states: %v", err)
 			}
 		}

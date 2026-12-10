@@ -21,6 +21,7 @@ import (
 	"github.com/openchami/power-control/v2/internal/auth"
 	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/domain"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -92,6 +93,7 @@ type pcsConfig struct {
 	jawsMonitor            bool
 	jawsMonitorInterval    int
 	jawsInsecureSkipVerify bool
+	endpointScheme         string
 }
 
 // etcdConfig holds the configuration for the ETCD storage (if that is used).
@@ -117,8 +119,14 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 		return fmt.Errorf("set JAWS_INSECURE_SKIP_VERIFY: %w", err)
 	}
 
+	scheme, err := endpoint.ParseScheme(pcs.endpointScheme)
+	if err != nil {
+		return fmt.Errorf("invalid endpoint-scheme: %w", err)
+	}
+	logger.Log.Infof("Using endpoint URL scheme: %s", scheme)
+	urlBuilder := endpoint.NewURLBuilder(scheme)
+
 	var authentication auth.Auth
-	var err error
 	switch pcs.authProvider {
 	case authProviderJWKS:
 		jwksURL := pcs.jwksURL
@@ -134,7 +142,7 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 	if err != nil {
 		return err
 	}
-	router := api.NewRouter(authentication)
+	router := api.NewRouter(authentication, urlBuilder)
 
 	var smdTokenSource oauth2.TokenSource
 	switch pcs.smdAuthProvider {
@@ -446,7 +454,7 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 	}
 	domain.PowerStatusMonitorInit(&domainGlobals,
 		logger.Log, (time.Duration(pwrSampleInterval) * time.Second),
-		statusTimeout, statusHttpRetries, maxIdleConns, maxIdleConnsPerHost)
+		statusTimeout, statusHttpRetries, maxIdleConns, maxIdleConnsPerHost, urlBuilder)
 
 	// Start up Monitoring of JAWS PDU devices
 	if domain.JawsMonitorEnabled() {
@@ -457,12 +465,12 @@ func runPCS(ctx context.Context, pcs *pcsConfig, etcd *etcdConfig, postgres *sto
 			jawsMonitorInterval = 30
 		}
 		logger.Log.Infof("Using JAWS_MONITOR_INTERVAL: %v", jawsMonitorInterval)
-		go domain.JawsMonitor(jawsMonitorInterval)
+		go domain.JawsMonitor(jawsMonitorInterval, urlBuilder)
 	} else {
 		logger.Log.Infof("JAWS Monitoring set to False")
 	}
 
-	domain.StartRecordsReaper()
+	domain.StartRecordsReaper(urlBuilder)
 
 	///////////////////////////////
 	//SIGNAL HANDLING -- //TODO does this need to move up ^ so it happens sooner?

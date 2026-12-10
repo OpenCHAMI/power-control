@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `ENDPOINT_SCHEME` (`--endpoint-scheme`) to choose `https` (the
+  default) or `http` for requests to hardware endpoints such as BMCs and PDU
+  controllers. An invalid value stops PCS at startup.
+
 ## [2.15.0] - 2026-11-30
 
 ### Changed

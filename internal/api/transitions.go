@@ -34,6 +34,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/domain"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 )
@@ -45,59 +46,61 @@ import (
 // That is the responsibility of the domain layer.
 
 // CreateTransition - creates a transition and will trigger a 'transition' flow
-func CreateTransition(w http.ResponseWriter, req *http.Request) {
-	var pb model.Passback
-	var parameters model.TransitionParameter
-	if req.Body != nil {
-		body, err := io.ReadAll(req.Body)
+func CreateTransition(urlBuilder endpoint.URLBuilder) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		var pb model.Passback
+		var parameters model.TransitionParameter
+		if req.Body != nil {
+			body, err := io.ReadAll(req.Body)
 
-		base.DrainAndCloseRequestBody(req)
+			base.DrainAndCloseRequestBody(req)
 
-		logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
+			logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
 
-		if err != nil {
-			pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+			if err != nil {
+				pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
+				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+				WriteHeaders(w, pb)
+				return
+			}
+
+			//This will validate that the uuid is valid
+			err = json.Unmarshal(body, &parameters)
+			if err != nil {
+				pb = model.BuildErrorPassback(http.StatusBadRequest, err)
+				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+				WriteHeaders(w, pb)
+				return
+			}
+		} else {
+			err := errors.New("empty body not allowed")
+			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
+			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
 			WriteHeaders(w, pb)
 			return
 		}
 
-		//This will validate that the uuid is valid
-		err = json.Unmarshal(body, &parameters)
+		//Validate the transition (specifically the Operation type)
+		transition, err := model.ToTransition(parameters, domain.GLOB.ExpireTimeMins)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+			logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid operation")
 			WriteHeaders(w, pb)
 			return
 		}
-	} else {
-		err := errors.New("empty body not allowed")
-		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
-		WriteHeaders(w, pb)
+
+		//Call the domain logic to do something!
+		pb = domain.TriggerTransition(transition, urlBuilder)
+
+		if pb.IsError == false {
+			location := "../transitions/" + (pb.Obj.(model.TransitionCreation).TransitionID.String())
+
+			WriteHeadersWithLocation(w, pb, location)
+		} else {
+			WriteHeaders(w, pb)
+		}
 		return
 	}
-
-	//Validate the transition (specifically the Operation type)
-	transition, err := model.ToTransition(parameters, domain.GLOB.ExpireTimeMins)
-	if err != nil {
-		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid operation")
-		WriteHeaders(w, pb)
-		return
-	}
-
-	//Call the domain logic to do something!
-	pb = domain.TriggerTransition(transition)
-
-	if pb.IsError == false {
-		location := "../transitions/" + (pb.Obj.(model.TransitionCreation).TransitionID.String())
-
-		WriteHeadersWithLocation(w, pb, location)
-	} else {
-		WriteHeaders(w, pb)
-	}
-	return
 }
 
 // GetTransitions - returns all transitions

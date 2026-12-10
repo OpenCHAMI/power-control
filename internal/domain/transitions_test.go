@@ -39,6 +39,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
@@ -174,7 +175,7 @@ func (ts *Transitions_TS) TestDoTransition() {
 	}
 	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
 	GLOB.DSP.StoreTransition(testTransition)
-	doTransition(testTransition.TransitionID)
+	doTransition(testTransition.TransitionID, endpoint.URLBuilder{})
 	resultsPb = GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusCompleted, results.TransitionStatus,
@@ -197,7 +198,7 @@ func (ts *Transitions_TS) TestDoTransition() {
 	}
 	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
 	GLOB.DSP.StoreTransition(testTransition)
-	doTransition(testTransition.TransitionID)
+	doTransition(testTransition.TransitionID, endpoint.URLBuilder{})
 	resultsPb = GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusCompleted, results.TransitionStatus,
@@ -212,7 +213,7 @@ func (ts *Transitions_TS) TestDoTransition() {
 	/////////
 	t.Logf("Gather power state data for the next tests")
 	updateComponentMap()
-	getHWStatesFromHW()
+	getHWStatesFromHW(endpoint.URLBuilder{})
 
 	/////////
 	// Test 3 - doTransition() Already correct state.
@@ -227,7 +228,7 @@ func (ts *Transitions_TS) TestDoTransition() {
 	}
 	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
 	GLOB.DSP.StoreTransition(testTransition)
-	doTransition(testTransition.TransitionID)
+	doTransition(testTransition.TransitionID, endpoint.URLBuilder{})
 	resultsPb = GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusCompleted, results.TransitionStatus,
@@ -250,11 +251,11 @@ func (ts *Transitions_TS) TestDoTransition() {
 	}
 	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
 	GLOB.DSP.StoreTransition(testTransition)
-	go doTransition(testTransition.TransitionID)
+	go doTransition(testTransition.TransitionID, endpoint.URLBuilder{})
 	// Wait for completion
 	for i := 0; i < 60; i++ {
 		time.Sleep(5 * time.Second)
-		getHWStatesFromHW()
+		getHWStatesFromHW(endpoint.URLBuilder{})
 		resultsPb = GetTransition(testTransition.TransitionID)
 		results = resultsPb.Obj.(model.TransitionResp)
 		if results.TransitionStatus == model.TransitionStatusCompleted {
@@ -272,7 +273,7 @@ func (ts *Transitions_TS) TestDoTransition() {
 	// Update power state data for the next tests
 	/////////
 	t.Logf("Update power state data for the next tests")
-	getHWStatesFromHW()
+	getHWStatesFromHW(endpoint.URLBuilder{})
 
 	/////////
 	// Test 5 - doTransition() Restart Init task w/ 4 previously created incomplete tasks.
@@ -319,11 +320,11 @@ func (ts *Transitions_TS) TestDoTransition() {
 	testTransition.TaskIDs = append(testTransition.TaskIDs, task.TaskID)
 	GLOB.DSP.StoreTransitionTask(task)
 	GLOB.DSP.StoreTransition(testTransition)
-	go doTransition(testTransition.TransitionID)
+	go doTransition(testTransition.TransitionID, endpoint.URLBuilder{})
 	// Wait for completion
 	for i := 0; i < 60; i++ {
 		time.Sleep(5 * time.Second)
-		getHWStatesFromHW()
+		getHWStatesFromHW(endpoint.URLBuilder{})
 		resultsPb = GetTransition(testTransition.TransitionID)
 		results = resultsPb.Obj.(model.TransitionResp)
 		if results.TransitionStatus == model.TransitionStatusCompleted {

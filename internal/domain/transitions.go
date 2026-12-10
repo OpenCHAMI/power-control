@@ -37,6 +37,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
@@ -227,7 +228,7 @@ func AbortTransitionID(transitionID uuid.UUID) (pb model.Passback) {
 	return
 }
 
-func TriggerTransition(transition model.Transition) (pb model.Passback) {
+func TriggerTransition(transition model.Transition, urlBuilder endpoint.URLBuilder) (pb model.Passback) {
 
 	// Store transition
 	err := GLOB.DSP.StoreTransition(transition)
@@ -238,7 +239,7 @@ func TriggerTransition(transition model.Transition) (pb model.Passback) {
 	}
 
 	// Start transition
-	go doTransition(transition.TransitionID)
+	go doTransition(transition.TransitionID, urlBuilder)
 
 	rsp := model.TransitionCreation{
 		TransitionID: transition.TransitionID,
@@ -253,7 +254,7 @@ func TriggerTransition(transition model.Transition) (pb model.Passback) {
 ///////////////////////////
 
 // Main worker for executing transitions
-func doTransition(transitionID uuid.UUID) {
+func doTransition(transitionID uuid.UUID, urlBuilder endpoint.URLBuilder) {
 	var (
 		xnameHierarchy []string
 		isSoft         bool
@@ -777,6 +778,20 @@ func doTransition(transitionID uuid.UUID) {
 				continue
 			}
 
+			actionURL, err := urlBuilder.BuildString(comp.HSMData.RfFQDN, comp.HSMData.PowerActionURI)
+			if err != nil {
+				comp.Task.Status = model.TransitionTaskStatusFailed
+				comp.Task.StatusDesc = "Failed to construct power action URL"
+				comp.Task.Error = err.Error()
+				depErrMsg := fmt.Sprintf("Failed to apply transition, %s, to dependency, %s.", powerAction, comp.Task.Xname)
+				failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+				err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+				if err != nil {
+					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				}
+				continue
+			}
+
 			comp.Task.StatusDesc = "Applying transition, " + powerAction
 			comp.Task.State = model.TaskState_Sending
 			comp.Task.Operation = powerActionOp
@@ -787,7 +802,7 @@ func doTransition(transitionID uuid.UUID) {
 			if isJawsURI(comp.HSMData.PowerActionURI) {
 				method = "PATCH"
 			}
-			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, "https://"+comp.HSMData.RfFQDN+comp.HSMData.PowerActionURI, bytes.NewBuffer([]byte(payload)))
+			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, actionURL, bytes.NewBuffer([]byte(payload)))
 			trsTaskList[trsTaskIdx].Request.Header.Set("Content-Type", "application/json")
 			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", GLOB.BaseTRSTask.ServiceName)
 			// Vault enabled?
@@ -1685,7 +1700,7 @@ func failDependentComps(xnameMap map[string]*TransitionComponent, powerAction st
 // - Restarts incomplete transitions (new/in-progress) that have been abandoned (LastActiveTime > 3*TransitionKeepAliveInterval).
 //
 // - Aborts incomplete transitions (new/in-progress) that have expired (AutomaticExpirationTime).
-func transitionsReaper() {
+func transitionsReaper(urlBuilder endpoint.URLBuilder) {
 	// Get all transitions
 	transitions, err := GLOB.DSP.GetAllTransitions()
 	if err != nil {
@@ -1720,7 +1735,7 @@ func transitionsReaper() {
 				}
 				// Pick it up to process the abort if it has been abandoned.
 				if ok && abandoned {
-					go doTransition(transition.TransitionID)
+					go doTransition(transition.TransitionID, urlBuilder)
 				}
 			}
 		} else if abandoned &&
@@ -1739,7 +1754,7 @@ func transitionsReaper() {
 			}
 			// ok == true mean we got it first. Start the processing thread.
 			if ok {
-				go doTransition(transition.TransitionID)
+				go doTransition(transition.TransitionID, urlBuilder)
 			}
 		} else if transition.Status == model.TransitionStatusAborted ||
 			transition.Status == model.TransitionStatusCompleted {
