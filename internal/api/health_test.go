@@ -26,6 +26,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -37,87 +38,79 @@ import (
 	base "github.com/Cray-HPE/hms-base/v2"
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/domain"
 	"github.com/openchami/power-control/v2/internal/hsm"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/storage"
 	"github.com/openchami/power-control/v2/internal/taskrun"
 )
 
 type Models_TS struct {
 	suite.Suite
+	handler   *HealthHandler
+	svcClient *hms_certs.HTTPClientPair
 }
 
-var glogger = logrus.New()
-
-var (
-	Running   bool
-	TLOC_rf   taskrun.TrsAPI
-	DSP       storage.StorageProvider
-	HSM       hsm.HSMProvider
-	CS        credstore.CredStoreProvider
-	svcClient *hms_certs.HTTPClientPair
-)
-
-// Since we're not actually running PCS per se, we have to set up globals
+// Since we're not actually running PCS per se, we have to set up dependencies
 // ourselves to connect to the other services.
-
-func setupGlobals(suite *Models_TS) {
+func (suite *Models_TS) setupHandler() {
 	var err error
-
-	Running = true
-	logger.Init()
-	logger.Log.Trace()
+	glogger := logrus.New()
 
 	smsServer := os.Getenv("SMS_SERVER")
 	if smsServer == "" {
 		smsServer = "http://blah/blah"
 	}
-	svcClient, err = hms_certs.CreateRetryableHTTPClientPair("", 10, 2, 4)
+	suite.svcClient, err = hms_certs.CreateRetryableHTTPClientPair("", 10, 2, 4)
 	suite.Assert().Equal(nil, err,
 		"ERROR creating retryable client pair: %v", err)
-	glb := hsm.HSM_GLOBALS{SvcName: "HSMLayerTest", Logger: glogger,
+	hsmProvider, err := hsm.NewHSMv2(hsm.Config{
+		SvcName: "HSMLayerTest", Logger: glogger,
 		LockEnabled: false, SMUrl: smsServer,
-		SVCHttpClient: svcClient}
-	HSM = &hsm.HSMv2{}
-	err = HSM.Init(&glb)
-	suite.Assert().Equal(err, nil, "ERROR calling Init(): %v", err)
+		SVCHttpClient: suite.svcClient,
+	})
+	suite.Assert().Equal(err, nil, "ERROR calling NewHSMv2(): %v", err)
 
-	workerSec := &taskrun.TRSHTTPLocal{}
-	TLOC_rf = workerSec
-	TLOC_rf.Init("HealthTest", glogger)
+	var tlocRF taskrun.TrsAPI = &taskrun.TRSHTTPLocal{}
+	tlocRF.Init("HealthTest", glogger)
 
-	tmpStorageImplementation := &storage.MEMStorage{
+	var dsp storage.StorageProvider = &storage.MEMStorage{
 		Logger: glogger,
 	}
-	DSP = tmpStorageImplementation
-	DSP.Init(glogger)
+	dsp.Init(glogger)
 
-	tmpCS := &credstore.VAULTv0{}
+	var cs credstore.CredStoreProvider
 
 	ve := os.Getenv("VAULT_ENABLED")
 	vkp := os.Getenv("VAULT_KEYPATH")
-	CS = tmpCS
 	if ve != "" {
-		var credStoreGlob credstore.CREDSTORE_GLOBALS
-		credStoreGlob.NewGlobals(glogger, &Running, 600, vkp)
-		CS.Init(&credStoreGlob)
+		cs, err = credstore.NewVaultStore(context.Background(), credstore.VaultConfig{
+			Logger:            glogger,
+			CredCacheDuration: 600,
+			VaultKeypath:      vkp,
+		})
+		suite.Require().NoError(err)
 	}
 
-	var domainGlobals domain.DOMAIN_GLOBALS
-	domainGlobals.NewGlobals(nil, TLOC_rf, nil, nil, nil,
-		&Running, DSP, HSM, (ve != ""),
-		CS, 20000, 1440, "health_test-pod")
-	domain.Init(&domainGlobals)
-
+	healthSvc, err := domain.NewHealthService(domain.HealthConfig{
+		Storage:      dsp,
+		HSM:          hsmProvider,
+		Credentials:  cs,
+		TaskRunner:   tlocRF,
+		VaultEnabled: ve != "",
+		Logger:       glogger,
+	})
+	suite.Require().NoError(err)
+	suite.handler, err = NewHealthHandler(healthSvc, glogger)
+	suite.Require().NoError(err)
 }
 
 //Convenience func to do HTTP requests to prevent code duplication.
 
-func doHTTP(url string, method string, pld []byte) ([]byte, int, error) {
+func (suite *Models_TS) doHTTP(url string, method string, pld []byte) ([]byte, int, error) {
 	var rdata []byte
 	var req *http.Request
 	var err error
@@ -131,7 +124,7 @@ func doHTTP(url string, method string, pld []byte) ([]byte, int, error) {
 		return rdata, 0, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
 
-	rsp, perr := svcClient.Do(req)
+	rsp, perr := suite.svcClient.Do(req)
 	defer base.DrainAndCloseResponseBody(rsp)
 
 	if perr != nil {
@@ -151,31 +144,29 @@ func (suite *Models_TS) TestHealthStuff() {
 	var rsp []byte
 	var scode int
 	var err error
-	var hrsp healthRsp
+	var hrsp domain.HealthStatus
 
 	t := suite.T()
 
-	//First, set up global stuff, which the health code uses.
+	suite.setupHandler()
 
-	setupGlobals(suite)
-
-	smServer := httptest.NewServer(http.HandlerFunc(GetLiveness))
+	smServer := httptest.NewServer(http.HandlerFunc(suite.handler.GetLiveness))
 	defer smServer.Close()
-	_, scode, err = doHTTP(smServer.URL, http.MethodGet, nil)
+	_, scode, err = suite.doHTTP(smServer.URL, http.MethodGet, nil)
 	suite.Assert().Equal(nil, err, "ERROR doing HTTP call to /liveness API: %v", err)
 	suite.Assert().Equal(http.StatusNoContent, scode,
 		"Bad status code: %d, was expecting %d", scode, http.StatusNoContent)
 
-	smServer2 := httptest.NewServer(http.HandlerFunc(GetReadiness))
+	smServer2 := httptest.NewServer(http.HandlerFunc(suite.handler.GetReadiness))
 	defer smServer2.Close()
-	_, scode, err = doHTTP(smServer2.URL, http.MethodGet, nil)
+	_, scode, err = suite.doHTTP(smServer2.URL, http.MethodGet, nil)
 	suite.Assert().Equal(nil, err, "ERROR doing HTTP call to /readiness API: %v", err)
 	suite.Assert().Equal(http.StatusNoContent, scode,
 		"Bad status code: %d, was expecting %d", scode, http.StatusNoContent)
 
-	smServer3 := httptest.NewServer(http.HandlerFunc(GetHealth))
+	smServer3 := httptest.NewServer(http.HandlerFunc(suite.handler.GetHealth))
 	defer smServer3.Close()
-	rsp, scode, err = doHTTP(smServer3.URL, http.MethodGet, nil)
+	rsp, scode, err = suite.doHTTP(smServer3.URL, http.MethodGet, nil)
 	suite.Assert().Equal(nil, err, "ERROR doing HTTP call to /health API: %v", err)
 	suite.Assert().Equal(http.StatusOK, scode,
 		"Bad status code: %d, was expecting %d", scode, http.StatusOK)
@@ -201,4 +192,52 @@ func (suite *Models_TS) TestHealthStuff() {
 
 func Test_Stuff(t *testing.T) {
 	suite.Run(t, new(Models_TS))
+}
+
+type fakeHealth struct {
+	ready  bool
+	status domain.HealthStatus
+}
+
+func (f fakeHealth) IsReady() bool               { return f.ready }
+func (f fakeHealth) Health() domain.HealthStatus { return f.status }
+
+func TestHealthHandlerValidation(t *testing.T) {
+	t.Parallel()
+	log := logrus.New()
+
+	_, err := NewHealthHandler(nil, log)
+	require.Error(t, err)
+	_, err = NewHealthHandler(fakeHealth{}, nil)
+	require.Error(t, err)
+}
+
+func TestHealthHandlerRoutes(t *testing.T) {
+	t.Parallel()
+	log := logrus.New()
+
+	handler, err := NewHealthHandler(fakeHealth{
+		ready: true,
+		status: domain.HealthStatus{
+			KvStore:      "connected, responsive",
+			StateManager: "connected, responsive",
+			Vault:        "disabled",
+			TaskRunner:   "connected, responsive, local mode",
+		},
+	}, log)
+	require.NoError(t, err)
+
+	router, err := NewRouter(noopAuth{}, log, []RouteGroup{handler}, nil)
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/readiness", nil))
+	require.Equal(t, http.StatusNoContent, rec.Code)
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var got domain.HealthStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Equal(t, "disabled", got.Vault)
 }

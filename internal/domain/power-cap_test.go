@@ -36,9 +36,9 @@ import (
 	"time"
 
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
+	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/hsm"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
 	"github.com/openchami/power-control/v2/internal/taskrun"
@@ -49,9 +49,7 @@ var RFServer *httptest.Server
 var HSMServer *httptest.Server
 
 func TestDoPowerCapTask(t *testing.T) {
-	var err error
-
-	err = doSetup()
+	svc, err := doSetup()
 	if err != nil {
 		t.Errorf("ERROR %v", err)
 	}
@@ -67,17 +65,17 @@ func TestDoPowerCapTask(t *testing.T) {
 		Xnames: []string{"x0c0s0b0n0", "x0c0s1b0n0"},
 	}
 
-	task := model.NewPowerCapSnapshotTask(params, GLOB.ExpireTimeMins)
+	task := model.NewPowerCapSnapshotTask(params, svc.expireTimeMins)
 
-	err = GLOB.DSP.StorePowerCapTask(task)
+	err = svc.dsp.StorePowerCapTask(task)
 	if err != nil {
 		t.Errorf("ERROR doPowerCapTask(1) failed - %s", err.Error())
 		return
 	}
 
-	doPowerCapTask(task.TaskID)
+	svc.doPowerCapTask(task.TaskID)
 
-	pb := GetPowerCapQuery(task.TaskID)
+	pb := svc.GetPowerCapQuery(task.TaskID)
 	if pb.IsError {
 		t.Errorf("ERROR doPowerCapTask(1) failed - %s", pb.Error.Detail)
 	}
@@ -116,17 +114,17 @@ func TestDoPowerCapTask(t *testing.T) {
 		}},
 	}}}
 
-	task2 := model.NewPowerCapPatchTask(params2, GLOB.ExpireTimeMins)
+	task2 := model.NewPowerCapPatchTask(params2, svc.expireTimeMins)
 
-	err = GLOB.DSP.StorePowerCapTask(task2)
+	err = svc.dsp.StorePowerCapTask(task2)
 	if err != nil {
 		t.Errorf("ERROR doPowerCapTask(2) failed - %s", err.Error())
 		return
 	}
 
-	doPowerCapTask(task2.TaskID)
+	svc.doPowerCapTask(task2.TaskID)
 
-	pb2 := GetPowerCapQuery(task2.TaskID)
+	pb2 := svc.GetPowerCapQuery(task2.TaskID)
 	if pb2.IsError {
 		t.Errorf("ERROR doPowerCapTask(2) failed - %s", pb2.Error.Detail)
 	}
@@ -155,7 +153,7 @@ func TestDoPowerCapTask(t *testing.T) {
 	expectedPowerCapTaskResp3Map[pctc.TaskID.String()] = expectedPowerCapTaskResp1
 	expectedPowerCapTaskResp3Map[pctc2.TaskID.String()] = expectedPowerCapTaskResp2
 
-	pb3 := GetPowerCap()
+	pb3 := svc.GetPowerCap()
 	if pb3.IsError {
 		t.Errorf("ERROR doPowerCapTask(3) failed - %s", pb3.Error.Detail)
 	}
@@ -179,30 +177,30 @@ func TestDoPowerCapTask(t *testing.T) {
 	/////////
 	// Test 4 - Test reaper function.
 	// Tests:
-	//   - powerCapReaper()
+	//   - Reap()
 	// NOTE: Doing this here in TestDoPowerCapTask()
 	//       for the convenience of having 2 tasks
 	//       already in storage.
 	/////////
-	expiredTask, err := GLOB.DSP.GetPowerCapTask(task2.TaskID)
+	expiredTask, err := svc.dsp.GetPowerCapTask(task2.TaskID)
 	if err != nil {
-		t.Errorf("ERROR powerCapReaper() failed - %s", err.Error())
+		t.Errorf("ERROR Reap() failed - %s", err.Error())
 		return
 	}
 	expiredTask.AutomaticExpirationTime = time.Now().Add(-3 * time.Second)
-	err = GLOB.DSP.StorePowerCapTask(*expiredTask)
+	err = svc.dsp.StorePowerCapTask(*expiredTask)
 	if err != nil {
-		t.Errorf("ERROR powerCapReaper() failed - %s", err.Error())
+		t.Errorf("ERROR Reap() failed - %s", err.Error())
 		return
 	}
-	powerCapReaper()
-	pb4 := GetPowerCapQuery(expiredTask.TaskID)
+	svc.Reap()
+	pb4 := svc.GetPowerCapQuery(expiredTask.TaskID)
 	if !pb4.IsError {
-		t.Errorf("ERROR powerCapReaper() failed - Expected an error.")
+		t.Errorf("ERROR Reap() failed - Expected an error.")
 		return
 	}
 	if pb4.StatusCode != 404 {
-		t.Errorf("ERROR powerCapReaper() failed - Expected a 404 error, received %s.", pb4.Error.Detail)
+		t.Errorf("ERROR Reap() failed - Expected a 404 error, received %s.", pb4.Error.Detail)
 		return
 	}
 }
@@ -213,23 +211,21 @@ func TestDoPowerCapTask(t *testing.T) {
 
 // Sets up everything needed for running power capping domain functions such as
 // httptest servers, HSM/storage/trs packages, etc.
-func doSetup() error {
+func doSetup() (*PowerCapService, error) {
 	var (
 		err                error
-		Running            bool = true
 		svcClient          *hms_certs.HTTPClientPair
-		TLOC_rf, TLOC_svc  taskrun.TrsAPI
+		tlocRF             taskrun.TrsAPI
 		serviceName        string = "PCS-domain-power-cap-test"
-		DSP                storage.StorageProvider
-		HSM                hsm.HSMProvider
-		VaultEnabled       bool = false
+		dsp                storage.StorageProvider
+		hsmProvider        hsm.HSMProvider
+		vaultEnabled       bool = false
 		StateManagerServer string
-		BaseTRSTask        taskrun.HttpTask
-		domainGlobals      DOMAIN_GLOBALS
+		baseTRSTask        taskrun.HttpTask
 	)
 
-	logger.Init()
-	logger.Log.Error()
+	log := logrus.New()
+	log.SetLevel(logrus.ErrorLevel)
 
 	RFServer = httptest.NewTLSServer(http.HandlerFunc(rfHandler))
 	rfUrl, _ := url.Parse(RFServer.URL)
@@ -240,46 +236,46 @@ func doSetup() error {
 
 	svcClient, err = hms_certs.CreateRetryableHTTPClientPair("", 10, 10, 4)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	BaseTRSTask.ServiceName = serviceName
-	BaseTRSTask.Timeout = 40 * time.Second
-	BaseTRSTask.Request, _ = http.NewRequest("GET", "", nil)
-	BaseTRSTask.Request.Header.Set("Content-Type", "application/json")
-	BaseTRSTask.Request.Header.Add("HMS-Service", BaseTRSTask.ServiceName)
+	baseTRSTask.ServiceName = serviceName
+	baseTRSTask.Timeout = 40 * time.Second
+	baseTRSTask.Request, _ = http.NewRequest("GET", "", nil)
+	baseTRSTask.Request.Header.Set("Content-Type", "application/json")
+	baseTRSTask.Request.Header.Add("HMS-Service", baseTRSTask.ServiceName)
 
 	workerSec := &taskrun.TRSHTTPLocal{}
-	workerSec.Logger = logger.Log
-	workerInsec := &taskrun.TRSHTTPLocal{}
-	workerInsec.Logger = logger.Log
-	TLOC_rf = workerSec
-	TLOC_svc = workerInsec
-	TLOC_rf.Init(serviceName, logger.Log)
-	TLOC_svc.Init(serviceName, logger.Log)
+	workerSec.Logger = log
+	tlocRF = workerSec
+	tlocRF.Init(serviceName, log)
 
-	tmpStorageImplementation := &storage.MEMStorage{
-		Logger: logger.Log,
+	dsp = &storage.MEMStorage{
+		Logger: log,
 	}
-	DSP = tmpStorageImplementation
-	DSP.Init(logger.Log)
+	dsp.Init(log)
 
-	HSM = &hsm.HSMv2{}
-
-	hsmGlob := hsm.HSM_GLOBALS{
+	hsmProvider, err = hsm.NewHSMv2(hsm.Config{
 		SvcName:       serviceName,
-		Logger:        logger.Log,
-		Running:       &Running,
+		Logger:        log,
 		SMUrl:         StateManagerServer,
 		SVCHttpClient: svcClient,
+	})
+	if err != nil {
+		return nil, err
 	}
-	HSM.Init(&hsmGlob)
 
-	domainGlobals.NewGlobals(&BaseTRSTask, TLOC_rf, TLOC_svc, nil, nil,
-		&Running, DSP, HSM, VaultEnabled, nil,
-		20000, 1440, "power-cap_test-pod")
-	Init(&domainGlobals)
-	return nil
+	return NewPowerCapService(PowerCapConfig{
+		BaseTRSTask:     baseTRSTask,
+		TaskRunner:      tlocRF,
+		Storage:         dsp,
+		HSM:             hsmProvider,
+		VaultEnabled:    vaultEnabled,
+		MaxNumCompleted: 20000,
+		ExpireTimeMins:  1440,
+		PodName:         "power-cap_test-pod",
+		Logger:          log,
+	})
 }
 
 // Cleans up things from doSetup() that don't get deleted/overwritten by doSetup() (i.e. httptest servers)

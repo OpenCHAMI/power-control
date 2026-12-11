@@ -30,7 +30,6 @@ import (
 	"github.com/google/uuid"
 	logrus "github.com/sirupsen/logrus"
 
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 )
 
@@ -42,56 +41,54 @@ type IDResp struct {
 	ID uuid.UUID `json:"id"`
 }
 
-// WriteJSON - writes JSON to the open http connection
-func WriteJSON(w http.ResponseWriter, i interface{}) {
+// writeJSON writes JSON to the open HTTP connection.
+func writeJSON(w http.ResponseWriter, i interface{}, log logrus.Ext1FieldLogger) {
 	obj, err := json.Marshal(i)
 	if err != nil {
-		logger.Log.Error(err)
+		log.Error(err)
 	}
 	_, err = w.Write(obj)
 	if err != nil {
-		logger.Log.Error(err)
+		log.Error(err)
 	}
 }
 
-// WriteHeaders - writes JSON to the open http connection along with headers
-func WriteHeaders(w http.ResponseWriter, pb model.Passback) {
+// writeHeaders writes JSON to the open HTTP connection along with headers.
+func writeHeaders(w http.ResponseWriter, pb model.Passback, log logrus.Ext1FieldLogger) {
 	if pb.IsError {
 		w.Header().Add("Content-Type", "application/problem+json")
 		w.WriteHeader(pb.StatusCode)
-		WriteJSON(w, pb.Error)
+		writeJSON(w, pb.Error, log)
 	} else if pb.Obj != nil {
 		w.Header().Add("Content-Type", "application/json")
 		w.WriteHeader(pb.StatusCode)
 		switch val := pb.Obj.(type) {
 		case []uuid.UUID:
-			WriteJSON(w, IDList{IDs: val})
+			writeJSON(w, IDList{IDs: val}, log)
 		case uuid.UUID:
-			WriteJSON(w, IDResp{ID: val})
+			writeJSON(w, IDResp{ID: val}, log)
 		default:
-			WriteJSON(w, pb.Obj)
+			writeJSON(w, pb.Obj, log)
 		}
 	} else {
 		w.WriteHeader(pb.StatusCode)
 	}
 }
 
-func WriteHeadersWithLocation(w http.ResponseWriter, pb model.Passback, location string) {
+func writeHeadersWithLocation(w http.ResponseWriter, pb model.Passback, location string, log logrus.Ext1FieldLogger) {
 	w.Header().Add("Location", location)
-	WriteHeaders(w, pb)
+	writeHeaders(w, pb, log)
 }
 
-// GetUUIDFromVars - attempts to retrieve a UUID from an http.Request URL
-// returns a passback
-func GetUUIDFromVars(key string, r *http.Request) (passback model.Passback) {
+// getUUIDFromVars retrieves and parses a UUID URL parameter.
+func getUUIDFromVars(key string, r *http.Request, log logrus.Ext1FieldLogger) (passback model.Passback) {
 	value := chi.URLParam(r, key)
-	logger.Log.WithFields(logrus.Fields{"key": value}).Debug("Attempting to parse UUID")
+	log.WithFields(logrus.Fields{"key": value}).Debug("Attempting to parse UUID")
 
 	UUID, err := uuid.Parse(value)
-
 	if err != nil {
 		passback = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Could not parse UUID: " + key)
+		log.WithFields(logrus.Fields{"ERROR": err}).Error("Could not parse UUID: " + key)
 		return passback
 	}
 	passback = model.BuildSuccessPassback(http.StatusOK, UUID)

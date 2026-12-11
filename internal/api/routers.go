@@ -23,22 +23,22 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"os"
-	"strings"
 	"time"
-
-	"github.com/openchami/power-control/v2/internal/auth"
-	"github.com/openchami/power-control/v2/internal/logger"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	openchami_logger "github.com/openchami/chi-middleware/log"
 	"github.com/rs/zerolog"
 	zlog "github.com/rs/zerolog/log"
+	"github.com/sirupsen/logrus"
+
+	"github.com/openchami/power-control/v2/internal/auth"
 )
 
-// Route - struct containing name,method, pattern and handlerFunction to invoke.
+// Route describes a single HTTP endpoint.
 type Route struct {
 	Name        string
 	Method      string
@@ -46,11 +46,15 @@ type Route struct {
 	HandlerFunc http.HandlerFunc
 }
 
-// Routes - a collection of Route
+// Routes is a collection of Route definitions.
 type Routes []Route
 
-// Logger - used for logging what methods were invoked and how long they took to complete
-func Logger(inner http.Handler, name string) http.Handler {
+// RouteGroup is implemented by each per-resource HTTP handler.
+type RouteGroup interface {
+	Routes() Routes
+}
+
+func loggerMiddleware(inner http.Handler, name string, log logrus.Ext1FieldLogger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 
@@ -59,7 +63,7 @@ func Logger(inner http.Handler, name string) http.Handler {
 		if name == "GetLiveness" ||
 			name == "GetReadiness" ||
 			name == "GetHealth" {
-			logger.Log.Debugf(
+			log.Debugf(
 				"%s %s %s %s",
 				r.Method,
 				r.RequestURI,
@@ -67,7 +71,7 @@ func Logger(inner http.Handler, name string) http.Handler {
 				time.Since(start),
 			)
 		} else {
-			logger.Log.Printf(
+			log.Printf(
 				"%s %s %s %s",
 				r.Method,
 				r.RequestURI,
@@ -78,131 +82,36 @@ func Logger(inner http.Handler, name string) http.Handler {
 	})
 }
 
-// NewRouter registers public and protected routes with request logging.
-func NewRouter(authentication auth.Auth) *chi.Mux {
+// NewRouter registers public and protected route groups with request logging.
+func NewRouter(authentication auth.Auth, log logrus.Ext1FieldLogger, public []RouteGroup, protected []RouteGroup) (http.Handler, error) {
+	if authentication == nil {
+		return nil, errors.New("must supply valid auth provider")
+	}
+	if log == nil {
+		return nil, errors.New("must supply valid logger")
+	}
 	router := chi.NewRouter()
-	// Setup logger
-	zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
-	logger := zlog.Output(zerolog.ConsoleWriter{Out: os.Stderr})
+
+	zlogger := zlog.Output(zerolog.ConsoleWriter{Out: os.Stderr})
 
 	router.Use(middleware.RedirectSlashes)
 	router.Use(middleware.RequestID)
-	router.Use(openchami_logger.OpenCHAMILogger(logger))
+	router.Use(openchami_logger.OpenCHAMILogger(zlogger))
 
-	protected := router.With(authentication.Wrap)
-	registerRoutes(router, protected)
+	protectedRouter := router.With(authentication.Wrap)
+	registerGroups(protectedRouter, protected, log)
+	registerGroups(router, public, log)
 	RegisterPProfHandlers(router)
 
-	return router
+	return router, nil
 }
 
-func registerRoutes(public, protected chi.Router) {
-	for _, route := range protectedRoutes {
-		handler := Logger(route.HandlerFunc, route.Name)
-		protected.Method(route.Method, route.Pattern, handler)
-		protected.Method(route.Method, "/v1"+route.Pattern, handler)
+func registerGroups(target chi.Router, groups []RouteGroup, log logrus.Ext1FieldLogger) {
+	for _, group := range groups {
+		for _, route := range group.Routes() {
+			handler := loggerMiddleware(route.HandlerFunc, route.Name, log)
+			target.Method(route.Method, route.Pattern, handler)
+			target.Method(route.Method, "/v1"+route.Pattern, handler)
+		}
 	}
-
-	// Health routes bypass authentication and authorization.
-	for _, route := range publicRoutes {
-		var handler http.Handler = route.HandlerFunc
-		handler = Logger(handler, route.Name)
-
-		public.Method(route.Method, route.Pattern, handler)
-
-		// With v1
-		public.Method(route.Method, "/v1"+route.Pattern, handler)
-	}
-}
-
-var protectedRoutes = Routes{
-	Route{
-		"Index",
-		"GET",
-		"/",
-		Index,
-	},
-	// Transitions
-	Route{
-		"GetTransitions",
-		strings.ToUpper("get"),
-		"/transitions",
-		GetTransitions,
-	},
-	Route{
-		"CreateTransition",
-		strings.ToUpper("post"),
-		"/transitions",
-		CreateTransition,
-	},
-	Route{
-		"GetTransitionID",
-		strings.ToUpper("get"),
-		"/transitions/{transitionID}",
-		GetTransitions,
-	},
-	Route{
-		"AbortTransitionID",
-		strings.ToUpper("delete"),
-		"/transitions/{transitionID}",
-		AbortTransitionID,
-	},
-	// Power Status
-	Route{
-		"GetPowerStatus",
-		strings.ToUpper("get"),
-		"/power-status",
-		GetPowerStatus,
-	},
-	Route{
-		"PostPowerStatus",
-		strings.ToUpper("post"),
-		"/power-status",
-		PostPowerStatus,
-	},
-	// Power Cap
-	Route{
-		"SnapshotPowerCap",
-		strings.ToUpper("post"),
-		"/power-cap/snapshot",
-		SnapshotPowerCap,
-	},
-	Route{
-		"PatchPowerCap",
-		strings.ToUpper("patch"),
-		"/power-cap",
-		PatchPowerCap,
-	},
-	Route{
-		"GetPowerCap",
-		strings.ToUpper("get"),
-		"/power-cap",
-		GetPowerCap,
-	},
-	Route{
-		"GetPowerCapQuery",
-		strings.ToUpper("get"),
-		"/power-cap/{taskID}",
-		GetPowerCapQuery,
-	},
-}
-var publicRoutes = Routes{
-	Route{
-		"GetLiveness",
-		strings.ToUpper("get"),
-		"/liveness",
-		GetLiveness,
-	},
-	Route{
-		"GetReadiness",
-		strings.ToUpper("get"),
-		"/readiness",
-		GetReadiness,
-	},
-	Route{
-		"GetHealth",
-		strings.ToUpper("get"),
-		"/health",
-		GetHealth,
-	},
 }

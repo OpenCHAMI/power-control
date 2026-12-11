@@ -33,19 +33,68 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
-	"github.com/openchami/power-control/v2/internal/domain"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 )
 
-// The API layer is responsible for Json Unmarshaling and Marshaling,
-// creating the correct parameter types, validating the parameters by schema
-// and calling the domain layer.   Validation in the API layer does not include 'domain level validation'.
-// e.g. Check to see if an Operation is valid type, not check if this transition can be completed.
-// That is the responsibility of the domain layer.
+type TransitionService interface {
+	CreateTransition(parameters model.TransitionParameter) model.Passback
+	GetTransition(transitionID uuid.UUID) model.Passback
+	GetTransitionStatuses() model.Passback
+	AbortTransitionID(transitionID uuid.UUID) model.Passback
+}
 
-// CreateTransition - creates a transition and will trigger a 'transition' flow
-func CreateTransition(w http.ResponseWriter, req *http.Request) {
+// TransitionHandler serves transition HTTP endpoints.
+type TransitionHandler struct {
+	service TransitionService
+	logger  logrus.Ext1FieldLogger
+}
+
+// NewTransitionHandler constructs a TransitionHandler. Callers must pass a
+// non-nil service implementation (not a typed nil pointer).
+func NewTransitionHandler(service TransitionService, logger logrus.Ext1FieldLogger) (*TransitionHandler, error) {
+	if service == nil {
+		return nil, errors.New("must supply valid transition service")
+	}
+	if logger == nil {
+		return nil, errors.New("must supply valid logger")
+	}
+	return &TransitionHandler{
+		service: service,
+		logger:  logger,
+	}, nil
+}
+
+func (h *TransitionHandler) Routes() Routes {
+	return Routes{
+		{
+			Name:        "GetTransitions",
+			Method:      http.MethodGet,
+			Pattern:     "/transitions",
+			HandlerFunc: h.GetTransitions,
+		},
+		{
+			Name:        "CreateTransition",
+			Method:      http.MethodPost,
+			Pattern:     "/transitions",
+			HandlerFunc: h.CreateTransition,
+		},
+		{
+			Name:        "GetTransitionID",
+			Method:      http.MethodGet,
+			Pattern:     "/transitions/{transitionID}",
+			HandlerFunc: h.GetTransitions,
+		},
+		{
+			Name:        "AbortTransitionID",
+			Method:      http.MethodDelete,
+			Pattern:     "/transitions/{transitionID}",
+			HandlerFunc: h.AbortTransitionID,
+		},
+	}
+}
+
+// CreateTransition creates a transition and triggers a transition flow.
+func (h *TransitionHandler) CreateTransition(w http.ResponseWriter, req *http.Request) {
 	var pb model.Passback
 	var parameters model.TransitionParameter
 	if req.Body != nil {
@@ -53,12 +102,12 @@ func CreateTransition(w http.ResponseWriter, req *http.Request) {
 
 		base.DrainAndCloseRequestBody(req)
 
-		logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
+		h.logger.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
 
 		if err != nil {
 			pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 
@@ -66,42 +115,32 @@ func CreateTransition(w http.ResponseWriter, req *http.Request) {
 		err = json.Unmarshal(body, &parameters)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 	} else {
 		err := errors.New("empty body not allowed")
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 
-	//Validate the transition (specifically the Operation type)
-	transition, err := model.ToTransition(parameters, domain.GLOB.ExpireTimeMins)
-	if err != nil {
-		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid operation")
-		WriteHeaders(w, pb)
-		return
-	}
+	//Call the domain logic to validate and trigger the transition
+	pb = h.service.CreateTransition(parameters)
 
-	//Call the domain logic to do something!
-	pb = domain.TriggerTransition(transition)
-
-	if pb.IsError == false {
+	if !pb.IsError {
 		location := "../transitions/" + (pb.Obj.(model.TransitionCreation).TransitionID.String())
 
-		WriteHeadersWithLocation(w, pb, location)
+		writeHeadersWithLocation(w, pb, location, h.logger)
 	} else {
-		WriteHeaders(w, pb)
+		writeHeaders(w, pb, h.logger)
 	}
-	return
 }
 
-// GetTransitions - returns all transitions
-func GetTransitions(w http.ResponseWriter, req *http.Request) {
+// GetTransitions returns all transitions or a specific transition by ID.
+func (h *TransitionHandler) GetTransitions(w http.ResponseWriter, req *http.Request) {
 	var pb model.Passback
 
 	defer base.DrainAndCloseRequestBody(req)
@@ -109,35 +148,31 @@ func GetTransitions(w http.ResponseWriter, req *http.Request) {
 	//If actionID is not in the params, then do ALL
 	if chi.URLParam(req, "transitionID") != "" {
 		//parse uuid and if its good then call GetTransition
-		pb = GetUUIDFromVars("transitionID", req)
+		pb = getUUIDFromVars("transitionID", req, h.logger)
 
 		if pb.IsError {
-			WriteHeaders(w, pb)
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 		transitionID := pb.Obj.(uuid.UUID)
-		pb = domain.GetTransition(transitionID)
-
+		pb = h.service.GetTransition(transitionID)
 	} else {
-
-		pb = domain.GetTransitionStatuses()
+		pb = h.service.GetTransitionStatuses()
 	}
-	WriteHeaders(w, pb)
-	return
+	writeHeaders(w, pb, h.logger)
 }
 
-// AbortTransitionID - abort transition by transitionID
-func AbortTransitionID(w http.ResponseWriter, req *http.Request) {
-	pb := GetUUIDFromVars("transitionID", req)
+// AbortTransitionID aborts a transition by transitionID.
+func (h *TransitionHandler) AbortTransitionID(w http.ResponseWriter, req *http.Request) {
+	pb := getUUIDFromVars("transitionID", req, h.logger)
 
 	base.DrainAndCloseRequestBody(req)
 
 	if pb.IsError {
-		WriteHeaders(w, pb)
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 	transitionID := pb.Obj.(uuid.UUID)
-	pb = domain.AbortTransitionID(transitionID)
-	WriteHeaders(w, pb)
-	return
+	pb = h.service.AbortTransitionID(transitionID)
+	writeHeaders(w, pb, h.logger)
 }

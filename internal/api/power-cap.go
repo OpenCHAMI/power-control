@@ -32,19 +32,68 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
-	"github.com/openchami/power-control/v2/internal/domain"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 )
 
-// The API layer is responsible for Json Unmarshaling and Marshaling,
-// creating the correct parameter types, validating the parameters by schema
-// and calling the domain layer.   Validation in the API layer does not include 'domain level validation'.
-// e.g. Check to see if the Snapshot request xnames array is valid type, not check if this xnames are in the system.
-// That is the responsibility of the domain layer.
+type PowerCapService interface {
+	SnapshotPowerCap(parameters model.PowerCapSnapshotParameter) model.Passback
+	PatchPowerCap(parameters model.PowerCapPatchParameter) model.Passback
+	GetPowerCap() model.Passback
+	GetPowerCapQuery(taskID uuid.UUID) model.Passback
+}
 
-// SnapshotPowerCap - creates a power cap snapshot for an array of xnames
-func SnapshotPowerCap(w http.ResponseWriter, req *http.Request) {
+// PowerCapHandler serves power-capping HTTP endpoints.
+type PowerCapHandler struct {
+	service PowerCapService
+	logger  logrus.Ext1FieldLogger
+}
+
+// NewPowerCapHandler constructs a PowerCapHandler. Callers must pass a
+// non-nil service implementation (not a typed nil pointer).
+func NewPowerCapHandler(service PowerCapService, logger logrus.Ext1FieldLogger) (*PowerCapHandler, error) {
+	if service == nil {
+		return nil, errors.New("must supply valid power-cap service")
+	}
+	if logger == nil {
+		return nil, errors.New("must supply valid logger")
+	}
+	return &PowerCapHandler{
+		service: service,
+		logger:  logger,
+	}, nil
+}
+
+func (h *PowerCapHandler) Routes() Routes {
+	return Routes{
+		{
+			Name:        "SnapshotPowerCap",
+			Method:      http.MethodPost,
+			Pattern:     "/power-cap/snapshot",
+			HandlerFunc: h.SnapshotPowerCap,
+		},
+		{
+			Name:        "PatchPowerCap",
+			Method:      http.MethodPatch,
+			Pattern:     "/power-cap",
+			HandlerFunc: h.PatchPowerCap,
+		},
+		{
+			Name:        "GetPowerCap",
+			Method:      http.MethodGet,
+			Pattern:     "/power-cap",
+			HandlerFunc: h.GetPowerCap,
+		},
+		{
+			Name:        "GetPowerCapQuery",
+			Method:      http.MethodGet,
+			Pattern:     "/power-cap/{taskID}",
+			HandlerFunc: h.GetPowerCapQuery,
+		},
+	}
+}
+
+// SnapshotPowerCap creates a power cap snapshot for an array of xnames.
+func (h *PowerCapHandler) SnapshotPowerCap(w http.ResponseWriter, req *http.Request) {
 	var pb model.Passback
 	var parameters model.PowerCapSnapshotParameter
 	if req.Body != nil {
@@ -52,53 +101,52 @@ func SnapshotPowerCap(w http.ResponseWriter, req *http.Request) {
 
 		base.DrainAndCloseRequestBody(req)
 
-		logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
+		h.logger.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
 
 		if err != nil {
 			pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 
 		err = json.Unmarshal(body, &parameters)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 
 		if len(parameters.Xnames) == 0 {
 			err := errors.New("Xname list is empty. A list of xnames is required")
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Empty xname list")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Empty xname list")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 	} else {
 		err := errors.New("empty body not allowed")
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 
 	//Call the domain logic to do something!
-	pb = domain.SnapshotPowerCap(parameters)
+	pb = h.service.SnapshotPowerCap(parameters)
 
-	if pb.IsError == false {
+	if !pb.IsError {
 		location := "../power-cap/" + (pb.Obj.(model.PowerCapTaskCreation).TaskID.String())
 
-		WriteHeadersWithLocation(w, pb, location)
+		writeHeadersWithLocation(w, pb, location, h.logger)
 	} else {
-		WriteHeaders(w, pb)
+		writeHeaders(w, pb, h.logger)
 	}
-	return
 }
 
-// PatchPowerCap - Patch power-cap values
-func PatchPowerCap(w http.ResponseWriter, req *http.Request) {
+// PatchPowerCap patches power-cap values.
+func (h *PowerCapHandler) PatchPowerCap(w http.ResponseWriter, req *http.Request) {
 	var pb model.Passback
 	var parameters model.PowerCapPatchParameter
 	if req.Body != nil {
@@ -106,27 +154,27 @@ func PatchPowerCap(w http.ResponseWriter, req *http.Request) {
 
 		base.DrainAndCloseRequestBody(req)
 
-		logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
+		h.logger.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
 
 		if err != nil {
 			pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 
 		err = json.Unmarshal(body, &parameters)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 	} else {
 		err := errors.New("empty body not allowed")
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 
@@ -149,46 +197,42 @@ func PatchPowerCap(w http.ResponseWriter, req *http.Request) {
 		}
 		err := errors.New(errormsg)
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode, "xnames": badCtls}).Error("Invalid control parameters for xnames detected")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode, "xnames": badCtls}).Error("Invalid control parameters for xnames detected")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 
 	//Call the domain logic to do something!
-	pb = domain.PatchPowerCap(parameters)
+	pb = h.service.PatchPowerCap(parameters)
 
-	if pb.IsError == false {
+	if !pb.IsError {
 		location := "../power-cap/" + (pb.Obj.(model.PowerCapTaskCreation).TaskID.String())
 
-		WriteHeadersWithLocation(w, pb, location)
+		writeHeadersWithLocation(w, pb, location, h.logger)
 	} else {
-		WriteHeaders(w, pb)
+		writeHeaders(w, pb, h.logger)
 	}
-	return
 }
 
-// GetPowerCap - Get PowerCap tasks array
-func GetPowerCap(w http.ResponseWriter, req *http.Request) {
+// GetPowerCap gets the PowerCap tasks array.
+func (h *PowerCapHandler) GetPowerCap(w http.ResponseWriter, req *http.Request) {
 	base.DrainAndCloseRequestBody(req)
 
-	var pb model.Passback
-	pb = domain.GetPowerCap()
-	WriteHeaders(w, pb)
-	return
+	pb := h.service.GetPowerCap()
+	writeHeaders(w, pb, h.logger)
 }
 
-// GetPowerCapQuery - Get PowerCap information by ID
-func GetPowerCapQuery(w http.ResponseWriter, req *http.Request) {
-	pb := GetUUIDFromVars("taskID", req)
+// GetPowerCapQuery gets PowerCap information by ID.
+func (h *PowerCapHandler) GetPowerCapQuery(w http.ResponseWriter, req *http.Request) {
+	pb := getUUIDFromVars("taskID", req, h.logger)
 
 	base.DrainAndCloseRequestBody(req)
 
 	if pb.IsError {
-		WriteHeaders(w, pb)
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 	taskID := pb.Obj.(uuid.UUID)
-	pb = domain.GetPowerCapQuery(taskID)
-	WriteHeaders(w, pb)
-	return
+	pb = h.service.GetPowerCapQuery(taskID)
+	writeHeaders(w, pb, h.logger)
 }

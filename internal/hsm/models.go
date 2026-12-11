@@ -25,15 +25,12 @@ package hsm
 import (
 	base "github.com/Cray-HPE/hms-base/v2"
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
-	reservation "github.com/openchami/smd/v2/pkg/service-reservations"
 	"github.com/sirupsen/logrus"
 )
 
-type HSM_GLOBALS struct {
+type Config struct {
 	SvcName           string
-	Logger            *logrus.Logger
-	Reservation       *reservation.Production
-	Running           *bool
+	Logger            logrus.Ext1FieldLogger
 	LockEnabled       bool
 	SMUrl             string
 	SVCHttpClient     *hms_certs.HTTPClientPair
