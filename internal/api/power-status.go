@@ -32,89 +32,105 @@ import (
 	"github.com/Cray-HPE/hms-xname/xnametypes"
 	"github.com/sirupsen/logrus"
 
-	"github.com/openchami/power-control/v2/internal/domain"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 )
 
-// The API layer is responsible for Json Unmarshaling and Marshaling,
-// creating the correct parameter types, validating the parameters by schema
-// and calling the domain layer.   Validation in the API layer does not include 'domain level validation'.
-// e.g. Check to see if an PowerStatus filter (like xname) is valid type, not check if this xname is available in the system.
-// That is the responsibility of the domain layer.
+type PowerStatusService interface {
+	GetPowerStatus(xnames []string, pwrStateFilter model.PowerStateFilter, mgmtStateFilter model.ManagementStateFilter) model.Passback
+}
 
-// Helper function that does the real work of GetPowerStatus and PostPowerStatus
-func doGetPowerStatus(w http.ResponseWriter,
+// PowerStatusHandler serves power-status HTTP endpoints.
+type PowerStatusHandler struct {
+	service PowerStatusService
+	logger  logrus.Ext1FieldLogger
+}
+
+// NewPowerStatusHandler constructs a PowerStatusHandler. Callers must pass a
+// non-nil service implementation (not a typed nil pointer).
+func NewPowerStatusHandler(service PowerStatusService, logger logrus.Ext1FieldLogger) (*PowerStatusHandler, error) {
+	if service == nil {
+		return nil, errors.New("must supply valid power-status service")
+	}
+	if logger == nil {
+		return nil, errors.New("must supply valid logger")
+	}
+	return &PowerStatusHandler{
+		service: service,
+		logger:  logger,
+	}, nil
+}
+
+func (h *PowerStatusHandler) Routes() Routes {
+	return Routes{
+		{
+			Name:        "GetPowerStatus",
+			Method:      http.MethodGet,
+			Pattern:     "/power-status",
+			HandlerFunc: h.GetPowerStatus,
+		},
+		{
+			Name:        "PostPowerStatus",
+			Method:      http.MethodPost,
+			Pattern:     "/power-status",
+			HandlerFunc: h.PostPowerStatus,
+		},
+	}
+}
+
+// Helper function that does the real work of GetPowerStatus and PostPowerStatus.
+func (h *PowerStatusHandler) doGetPowerStatus(w http.ResponseWriter,
 	xnamesReq []string,
 	powerStateFilterReq, managementStateFilterReq string) {
 	var pb model.Passback
 
-	///////////
-	// Validate Params & Cast to Types
-	///////////
-
 	psf, err := model.ToPowerStateFilter(powerStateFilterReq)
 	if err != nil {
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid PowerStateFilter")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid PowerStateFilter")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 
 	msf, err := model.ToManagementStateFilter(managementStateFilterReq)
 	if err != nil {
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid ManagementStateFilter")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid ManagementStateFilter")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 	//validates the schema of the xname, not that the xname actually exists; that requires a HSM call.
 	xnames, badXnames := xnametypes.ValidateCompIDs(xnamesReq, true)
 	if len(badXnames) > 0 {
-
 		errormsg := "invalid xnames detected:"
 		for _, badxname := range badXnames {
 			errormsg += " " + badxname
 		}
 		err := errors.New(errormsg)
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode, "xnames": badXnames}).Error("Invalid xnames detected")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode, "xnames": badXnames}).Error("Invalid xnames detected")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 
-	pb = domain.GetPowerStatus(xnames, psf, msf)
-
-	WriteHeaders(w, pb)
-	return
+	pb = h.service.GetPowerStatus(xnames, psf, msf)
+	writeHeaders(w, pb, h.logger)
 }
 
-// GetPowerStatus - Returns the power status of the hardware
-func GetPowerStatus(w http.ResponseWriter, req *http.Request) {
-	/////////
-	// RETRIEVE PARAMS
-	/////////
-
+// GetPowerStatus returns the power status of the hardware.
+func (h *PowerStatusHandler) GetPowerStatus(w http.ResponseWriter, req *http.Request) {
 	queryParams := req.URL.Query()
 
 	base.DrainAndCloseRequestBody(req)
 
-	//xnames really is an array
 	xnamesReq := queryParams["xname"]
-
-	//The specification only allows 1 instance of this to be passed; the .Get returns only a single instance
 	powerStateFilterReq := queryParams.Get("powerStateFilter")
-
-	//The specification only allows 1 instance of this to be passed; the .Get returns only a single instance
 	managementStateFilterReq := queryParams.Get("managementStateFilter")
 
-	doGetPowerStatus(w, xnamesReq, powerStateFilterReq, managementStateFilterReq)
-	return
+	h.doGetPowerStatus(w, xnamesReq, powerStateFilterReq, managementStateFilterReq)
 }
 
-// PostPowerStatus - Returns the power status of the hardware, but
-// with the parameters being in the payload of the request
-func PostPowerStatus(w http.ResponseWriter, req *http.Request) {
+// PostPowerStatus returns the power status of the hardware with parameters in the request payload.
+func (h *PowerStatusHandler) PostPowerStatus(w http.ResponseWriter, req *http.Request) {
 	var pb model.Passback
 	var parameters model.PowerStatusParameter
 	if req.Body != nil {
@@ -122,30 +138,29 @@ func PostPowerStatus(w http.ResponseWriter, req *http.Request) {
 
 		base.DrainAndCloseRequestBody(req)
 
-		logger.Log.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
+		h.logger.WithFields(logrus.Fields{"body": string(body)}).Trace("Printing request body")
 
 		if err != nil {
 			pb := model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error detected retrieving body")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 
 		err = json.Unmarshal(body, &parameters)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
-			WriteHeaders(w, pb)
+			h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Unparseable json")
+			writeHeaders(w, pb, h.logger)
 			return
 		}
 	} else {
 		err := errors.New("empty body not allowed")
 		pb = model.BuildErrorPassback(http.StatusBadRequest, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
-		WriteHeaders(w, pb)
+		h.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("empty body")
+		writeHeaders(w, pb, h.logger)
 		return
 	}
 
-	doGetPowerStatus(w, parameters.Xnames, parameters.PowerStateFilter, parameters.ManagementStateFilter)
-	return
+	h.doGetPowerStatus(w, parameters.Xnames, parameters.PowerStateFilter, parameters.ManagementStateFilter)
 }

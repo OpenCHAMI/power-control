@@ -27,6 +27,8 @@ package main
 import (
 	"os"
 
+	"github.com/rs/zerolog"
+
 	"github.com/openchami/power-control/v2/internal/auth"
 	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -35,7 +37,6 @@ import (
 func main() {
 	pcs := pcsConfig{
 		hsmLockEnabled:    true,
-		runControl:        false,
 		credCacheDuration: 600,
 	}
 	postgres := storage.DefaultPostgresConfig()
@@ -44,6 +45,8 @@ func main() {
 	var oauth2 auth.OAuth2Config
 
 	logger.Init()
+	// Configure process-wide zerolog timestamp format for the HTTP middleware logger.
+	zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
 
 	rootCommand := createRootCommand(&pcs, &etcd, &postgres, &oauth2)
 	// Add the Postgres initialization command

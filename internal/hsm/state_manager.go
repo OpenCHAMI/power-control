@@ -61,21 +61,31 @@ type CompQuery struct {
 	ComponentIDs []string `json:"ComponentIDs"`
 }
 
-func (b *HSMv2) Init(globals *HSM_GLOBALS) error {
-	b.HSMGlobals = HSM_GLOBALS{}
-	b.HSMGlobals = *globals
-
-	if b.HSMGlobals.Logger == nil {
-		//Set up logger with defaults.
-		b.HSMGlobals.Logger = logrus.New()
+func NewHSMv2(cfg Config) (*HSMv2, error) {
+	if cfg.SVCHttpClient == nil {
+		return nil, errors.New("no microservice HTTP client is present")
+	}
+	if cfg.SMUrl == "" {
+		return nil, errors.New("no State Manager base URL is present")
+	}
+	if cfg.Logger == nil {
+		return nil, errors.New("must supply valid logger")
 	}
 
-	svcName := b.HSMGlobals.SvcName
+	log := cfg.Logger
+
+	svcName := cfg.SvcName
 	if svcName == "" {
 		svcName = "PCS"
 	}
 
-	if b.HSMGlobals.LockEnabled {
+	maxComponentQuery := cfg.MaxComponentQuery
+	if maxComponentQuery <= 0 {
+		maxComponentQuery = HSM_MAX_COMPONENT_QUERY
+	}
+
+	var rsv *reservation.Production
+	if cfg.LockEnabled {
 		//Enable HSM component reservation, and set up the reservation
 		//service's own logger.
 
@@ -111,39 +121,35 @@ func (b *HSMv2) Init(globals *HSM_GLOBALS) error {
 		Formatter.ForceColors = true
 		logy.SetFormatter(Formatter)
 
-		b.HSMGlobals.Reservation = &reservation.Production{}
+		rsv = &reservation.Production{}
 
 		// Select the HTTP client to use
-		httpClient := b.HSMGlobals.SVCHttpClient.InsecureClient
-		if b.HSMGlobals.SVCHttpClient.SecureClient != nil {
-			httpClient = b.HSMGlobals.SVCHttpClient.SecureClient
+		httpClient := cfg.SVCHttpClient.InsecureClient
+		if cfg.SVCHttpClient.SecureClient != nil {
+			httpClient = cfg.SVCHttpClient.SecureClient
 		}
 
-		// Initialize the reservation production instance with our http client, so  bearer tokens are added to requests
-		b.HSMGlobals.Reservation.InitWithHTTPClient(b.HSMGlobals.SMUrl, "", 1, logy, svcName, httpClient)
+		// Initialize the reservation production instance with our http client, so bearer tokens are added to requests
+		rsv.InitWithHTTPClient(cfg.SMUrl, "", 1, logy, svcName, httpClient)
 	}
 
-	//Make sure certain things are set up
-
-	if b.HSMGlobals.MaxComponentQuery == 0 {
-		b.HSMGlobals.MaxComponentQuery = HSM_MAX_COMPONENT_QUERY
-	}
-	if b.HSMGlobals.SVCHttpClient == nil {
-		return fmt.Errorf("ERROR: no microservice HTTP client is present.")
-	}
-	if b.HSMGlobals.SMUrl == "" {
-		return fmt.Errorf("ERROR: no State Manager base URL is present.")
-	}
-
-	return nil
+	return &HSMv2{
+		svcName:           svcName,
+		logger:            log,
+		reservation:       rsv,
+		lockEnabled:       cfg.LockEnabled,
+		smURL:             cfg.SMUrl,
+		svcHTTPClient:     cfg.SVCHttpClient,
+		maxComponentQuery: maxComponentQuery,
+	}, nil
 }
 
 func (b *HSMv2) Ping() (err error) {
-	finalURL := b.HSMGlobals.SMUrl + hsmLivenessPath
+	finalURL := b.smURL + hsmLivenessPath
 
 	req, err := http.NewRequest("GET", finalURL, nil)
 	if err != nil {
-		b.HSMGlobals.Logger.Error(err)
+		b.logger.Error(err)
 		return
 	}
 
@@ -151,7 +157,7 @@ func (b *HSMv2) Ping() (err error) {
 
 	req = req.WithContext(reqContext)
 
-	rsp, err := b.HSMGlobals.SVCHttpClient.Do(req)
+	rsp, err := b.svcHTTPClient.Do(req)
 
 	// Always drain response bodies and close even if not looking at body
 	base.DrainAndCloseResponseBody(rsp)
@@ -159,7 +165,7 @@ func (b *HSMv2) Ping() (err error) {
 	reqCtxCancel() // Release resources and signal context timeout to stop
 
 	if err != nil {
-		b.HSMGlobals.Logger.Error(err)
+		b.logger.Error(err)
 		return
 	}
 
@@ -178,7 +184,7 @@ func (b *HSMv2) ReserveComponents(compList []ReservationData) ([]*ReservationDat
 	var depKeys []reservation.Key
 	var resKeys []reservation.Reservation
 
-	if !b.HSMGlobals.LockEnabled {
+	if !b.lockEnabled {
 		for i := range compList {
 			retData = append(retData, &compList[i])
 		}
@@ -213,13 +219,13 @@ func (b *HSMv2) ReserveComponents(compList []ReservationData) ([]*ReservationDat
 
 	// Reacquire any reservations we may have previously held
 	if len(resKeys) > 0 {
-		resList, resErr := b.HSMGlobals.Reservation.Reacquire(resKeys, true)
+		resList, resErr := b.reservation.Reacquire(resKeys, true)
 		if resErr != nil {
 			return retData, fmt.Errorf("ERROR reacquiring reservations: %v", resErr)
 		}
 
 		if len(resList.Success.ComponentIDs) > 0 {
-			chkResp, chkErr := b.HSMGlobals.Reservation.FlexCheck(resList.Success.ComponentIDs)
+			chkResp, chkErr := b.reservation.FlexCheck(resList.Success.ComponentIDs)
 			if resErr != nil {
 				return retData, fmt.Errorf("ERROR checking reacquired reservations: %v", chkErr)
 			}
@@ -236,7 +242,7 @@ func (b *HSMv2) ReserveComponents(compList []ReservationData) ([]*ReservationDat
 	}
 
 	if len(depKeys) > 0 {
-		depList, depErr := b.HSMGlobals.Reservation.ValidateDeputyKeys(depKeys)
+		depList, depErr := b.reservation.ValidateDeputyKeys(depKeys)
 		if depErr != nil {
 			return retData, fmt.Errorf("ERROR validating deputy keys: %v", depErr)
 		}
@@ -263,7 +269,7 @@ func (b *HSMv2) ReserveComponents(compList []ReservationData) ([]*ReservationDat
 		return retData, nil
 	}
 
-	acList, acErr := b.HSMGlobals.Reservation.FlexAquire(aquireList)
+	acList, acErr := b.reservation.FlexAquire(aquireList)
 	if acErr != nil {
 		return retData, fmt.Errorf("ERROR aquiring needed reservations: %v", acErr)
 	}
@@ -303,7 +309,7 @@ func (b *HSMv2) CheckDeputyKeys(compList []ReservationData) error {
 		return nil
 	}
 
-	checkList, cerr := b.HSMGlobals.Reservation.ValidateDeputyKeys(keyList)
+	checkList, cerr := b.reservation.ValidateDeputyKeys(keyList)
 	if cerr != nil {
 		return fmt.Errorf("Error in deputy key check: %v", cerr)
 	}
@@ -327,7 +333,7 @@ func (b *HSMv2) CheckDeputyKeys(compList []ReservationData) error {
 func (b *HSMv2) ReleaseComponents(compList []ReservationData) ([]*ReservationData, error) {
 	var retData []*ReservationData
 
-	if !b.HSMGlobals.LockEnabled {
+	if !b.lockEnabled {
 		return retData, nil
 	}
 
@@ -345,7 +351,7 @@ func (b *HSMv2) ReleaseComponents(compList []ReservationData) ([]*ReservationDat
 		return retData, nil
 	}
 
-	rsv, rsvErr := b.HSMGlobals.Reservation.FlexRelease(clearList)
+	rsv, rsvErr := b.reservation.FlexRelease(clearList)
 	if rsvErr != nil {
 		return retData, fmt.Errorf("ERROR releasing reservations: %v", rsvErr)
 	}
@@ -377,10 +383,10 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 	}
 
 	compIX := 0
-	for numComps := len(hd); numComps > 0; numComps = numComps - b.HSMGlobals.MaxComponentQuery {
+	for numComps := len(hd); numComps > 0; numComps = numComps - b.maxComponentQuery {
 		idCount := numComps
-		if idCount > b.HSMGlobals.MaxComponentQuery {
-			idCount = b.HSMGlobals.MaxComponentQuery
+		if idCount > b.maxComponentQuery {
+			idCount = b.maxComponentQuery
 		}
 
 		//Construct the URL
@@ -389,7 +395,7 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 			urlSuffix = urlSuffix + "&id=" + xnames[compIX]
 			compIX++
 		}
-		smurl := b.HSMGlobals.SMUrl + hsmInventoryComponentEndpointPath +
+		smurl := b.smURL + hsmInventoryComponentEndpointPath +
 			"?" + strings.TrimLeft(urlSuffix, "&")
 
 		//Make the HSM call
@@ -403,7 +409,7 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 
 		req = req.WithContext(reqContext)
 
-		rsp, rsperr := b.HSMGlobals.SVCHttpClient.Do(req)
+		rsp, rsperr := b.svcHTTPClient.Do(req)
 		if rsperr != nil {
 			// Always drain and close response bodies
 			base.DrainAndCloseResponseBody(rsp)
@@ -442,7 +448,7 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 		for _, comp := range jdata.ComponentEndpoints {
 			_, ok := hd[comp.ID]
 			if !ok {
-				b.HSMGlobals.Logger.Warnf("HSM inventory/component item '%s' not found in internal map! Ignoring.",
+				b.logger.Warnf("HSM inventory/component item '%s' not found in internal map! Ignoring.",
 					comp.ID)
 				continue
 			}
@@ -495,12 +501,12 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 						// unmarshalling may leave it as a generic map.
 						rawInfo, err := json.Marshal(comp.RedfishOutletInfo)
 						if err != nil {
-							b.HSMGlobals.Logger.Warnf("Error marshalling RedfishOutletInfo for '%s': %v", comp.ID, err)
+							b.logger.Warnf("Error marshalling RedfishOutletInfo for '%s': %v", comp.ID, err)
 							break
 						}
 						outInfo = new(rf.ComponentOutletInfo)
 						if err = json.Unmarshal(rawInfo, outInfo); err != nil {
-							b.HSMGlobals.Logger.Warnf("Error unmarshalling RedfishOutletInfo for '%s': %v", comp.ID, err)
+							b.logger.Warnf("Error unmarshalling RedfishOutletInfo for '%s': %v", comp.ID, err)
 							break
 						}
 					}
@@ -511,7 +517,7 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 				}
 
 			default:
-				b.HSMGlobals.Logger.Errorf("Unknown HSM Inventory/ComponentEndpoint type '%s'.",
+				b.logger.Errorf("Unknown HSM Inventory/ComponentEndpoint type '%s'.",
 					comp.ComponentEndpointType)
 			}
 		}
@@ -601,7 +607,7 @@ func (b *HSMv2) GetStateComponents(xnames []string) (base.ComponentArray, error)
 	var queryData CompQuery
 	var retData base.ComponentArray
 
-	smurl := b.HSMGlobals.SMUrl + hsmStateComponentsQueryPath
+	smurl := b.smURL + hsmStateComponentsQueryPath
 	queryData.ComponentIDs = xnames
 	ba, baerr := json.Marshal(&queryData)
 	if baerr != nil {
@@ -619,7 +625,7 @@ func (b *HSMv2) GetStateComponents(xnames []string) (base.ComponentArray, error)
 
 	req = req.WithContext(reqContext)
 
-	rsp, rsperr := b.HSMGlobals.SVCHttpClient.Do(req)
+	rsp, rsperr := b.svcHTTPClient.Do(req)
 	if rsperr != nil {
 		// Always drain and close response bodies
 		base.DrainAndCloseResponseBody(rsp)
@@ -661,7 +667,7 @@ func (b *HSMv2) GetStateComponents(xnames []string) (base.ComponentArray, error)
 func (b *HSMv2) FillPowerMapData(hd map[string]*HsmData) error {
 	var retData []sm.PowerMap
 
-	smurl := b.HSMGlobals.SMUrl + hsmPowerMapPath
+	smurl := b.smURL + hsmPowerMapPath
 
 	req, err := http.NewRequest(http.MethodGet, smurl, nil)
 	if err != nil {
@@ -672,7 +678,7 @@ func (b *HSMv2) FillPowerMapData(hd map[string]*HsmData) error {
 
 	req = req.WithContext(reqContext)
 
-	rsp, rsperr := b.HSMGlobals.SVCHttpClient.Do(req)
+	rsp, rsperr := b.svcHTTPClient.Do(req)
 	if rsperr != nil {
 		// Always drain and close response bodies
 		base.DrainAndCloseResponseBody(rsp)
@@ -740,7 +746,7 @@ type BulkStateData struct {
 }
 
 func (b *HSMv2) BulkComponentStateUpdate(xnames []string, state string) error {
-	smurl := b.HSMGlobals.SMUrl + hsmStateComponentsBulkStateData
+	smurl := b.smURL + hsmStateComponentsBulkStateData
 
 	bulkStateData := BulkStateData{
 		ComponentIDs: xnames,
@@ -761,7 +767,7 @@ func (b *HSMv2) BulkComponentStateUpdate(xnames []string, state string) error {
 
 	req = req.WithContext(reqContext)
 
-	rsp, rsperr := b.HSMGlobals.SVCHttpClient.Do(req)
+	rsp, rsperr := b.svcHTTPClient.Do(req)
 
 	defer base.DrainAndCloseResponseBody(rsp)
 	defer reqCtxCancel()

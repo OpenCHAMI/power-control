@@ -24,6 +24,7 @@ package domain
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	base "github.com/Cray-HPE/hms-base/v2"
@@ -42,9 +44,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
+	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/hsm"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
+	"github.com/openchami/power-control/v2/internal/storage"
+	"github.com/openchami/power-control/v2/internal/taskrun"
 )
 
 ///////////////////////////
@@ -186,25 +190,171 @@ type PowerMetric struct {
 }
 
 ///////////////////////////
-// Power Capping Domain Functions
+// Power Capping Service
 ///////////////////////////
 
+type PowerCapConfig struct {
+	// BaseTRSTask is used as a read-only template; CreateTaskList clones its
+	// underlying Request for each outgoing batch.
+	BaseTRSTask     taskrun.HttpTask
+	TaskRunner      taskrun.TrsAPI
+	Storage         storage.StorageProvider
+	HSM             hsm.HSMProvider
+	Credentials     credstore.CredStoreProvider
+	VaultEnabled    bool
+	MaxNumCompleted int
+	ExpireTimeMins  int
+	PodName         string
+	Logger          logrus.Ext1FieldLogger
+}
+
+type PowerCapService struct {
+	baseTRSTask     taskrun.HttpTask
+	rfTloc          taskrun.TrsAPI
+	dsp             storage.StorageProvider
+	hsm             hsm.HSMProvider
+	cs              credstore.CredStoreProvider
+	vaultEnabled    bool
+	maxNumCompleted int
+	expireTimeMins  int
+	podName         string
+	logger          logrus.Ext1FieldLogger
+
+	mu      sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stopped bool
+	wg      sync.WaitGroup
+}
+
+func NewPowerCapService(cfg PowerCapConfig) (*PowerCapService, error) {
+	if cfg.Storage == nil {
+		return nil, errors.New("must supply valid storage provider")
+	}
+	if cfg.HSM == nil {
+		return nil, errors.New("must supply valid HSM handle")
+	}
+	if cfg.VaultEnabled && cfg.Credentials == nil {
+		return nil, errors.New("must supply valid credential store handle when vault is enabled")
+	}
+	if cfg.TaskRunner == nil {
+		return nil, errors.New("must supply valid task runner service handle")
+	}
+	if cfg.BaseTRSTask.Request == nil {
+		return nil, errors.New("must supply valid base TRS task")
+	}
+	if cfg.Logger == nil {
+		return nil, errors.New("must supply valid logger")
+	}
+	return &PowerCapService{
+		baseTRSTask:     cfg.BaseTRSTask,
+		rfTloc:          cfg.TaskRunner,
+		dsp:             cfg.Storage,
+		hsm:             cfg.HSM,
+		cs:              cfg.Credentials,
+		vaultEnabled:    cfg.VaultEnabled,
+		maxNumCompleted: cfg.MaxNumCompleted,
+		expireTimeMins:  cfg.ExpireTimeMins,
+		podName:         cfg.PodName,
+		logger:          cfg.Logger,
+	}, nil
+}
+
+// Start launches the background power-cap records reaper until Stop is called
+// or ctx is cancelled. Calling Start while already running is a no-op.
+func (s *PowerCapService) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.ctx = runCtx
+	s.cancel = cancel
+	s.stopped = false
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runReaper(runCtx)
+	}()
+}
+
+// Stop cancels the reaper and waits for the reaper and all in-flight power-cap
+// workers to exit.
+func (s *PowerCapService) Stop() {
+	s.mu.Lock()
+	s.stopped = true
+	cancel := s.cancel
+	s.cancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+}
+
+func (s *PowerCapService) runReaper(ctx context.Context) {
+	s.logger.Debug("Starting power-cap records reaper.")
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.Reap()
+		}
+	}
+}
+
+// admitTask atomically checks that the service is not shutting down and claims
+// a worker slot on s.wg before persisting a new task. Callers that receive true
+// must either start a worker that calls s.wg.Done() or call s.wg.Done() on an
+// early store error.
+//
+// Unlike transitions, power-cap tasks do not loop or wait on external
+// confirmations; they run a single TRS request batch bounded by
+// BaseTRSTask.Timeout, so admitted tasks finish promptly without per-step
+// context cancellation.
+func (s *PowerCapService) admitTask() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || (s.ctx != nil && s.ctx.Err() != nil) {
+		return false
+	}
+	s.wg.Add(1)
+	return true
+}
+
 // Start a power cap snapshot task
-func SnapshotPowerCap(parameters model.PowerCapSnapshotParameter) (pb model.Passback) {
-
-	// Create task
-	task := model.NewPowerCapSnapshotTask(parameters, GLOB.ExpireTimeMins)
-
-	// Store task
-	err := GLOB.DSP.StorePowerCapTask(task)
-	if err != nil {
-		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new power capping task")
+func (s *PowerCapService) SnapshotPowerCap(parameters model.PowerCapSnapshotParameter) (pb model.Passback) {
+	if !s.admitTask() {
+		err := errors.New("service is shutting down")
+		pb = model.BuildErrorPassback(http.StatusServiceUnavailable, err)
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Warn("Rejecting power-cap snapshot during shutdown")
 		return
 	}
 
-	// Start task
-	go doPowerCapTask(task.TaskID)
+	// Create task
+	task := model.NewPowerCapSnapshotTask(parameters, s.expireTimeMins)
+
+	// Store task
+	err := s.dsp.StorePowerCapTask(task)
+	if err != nil {
+		s.wg.Done()
+		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new power capping task")
+		return
+	}
+
+	// Start task using the worker slot claimed by admitTask.
+	go func() {
+		defer s.wg.Done()
+		s.doPowerCapTask(task.TaskID)
+	}()
 
 	rsp := model.PowerCapTaskCreation{
 		TaskID: task.TaskID,
@@ -214,20 +364,31 @@ func SnapshotPowerCap(parameters model.PowerCapSnapshotParameter) (pb model.Pass
 }
 
 // Start a power cap patch task for setting power limits for nodes.
-func PatchPowerCap(parameters model.PowerCapPatchParameter) (pb model.Passback) {
-	// Create task
-	task := model.NewPowerCapPatchTask(parameters, GLOB.ExpireTimeMins)
-
-	// Store task
-	err := GLOB.DSP.StorePowerCapTask(task)
-	if err != nil {
-		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new power capping task")
+func (s *PowerCapService) PatchPowerCap(parameters model.PowerCapPatchParameter) (pb model.Passback) {
+	if !s.admitTask() {
+		err := errors.New("service is shutting down")
+		pb = model.BuildErrorPassback(http.StatusServiceUnavailable, err)
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Warn("Rejecting power-cap patch during shutdown")
 		return
 	}
 
-	// Start task
-	go doPowerCapTask(task.TaskID)
+	// Create task
+	task := model.NewPowerCapPatchTask(parameters, s.expireTimeMins)
+
+	// Store task
+	err := s.dsp.StorePowerCapTask(task)
+	if err != nil {
+		s.wg.Done()
+		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new power capping task")
+		return
+	}
+
+	// Start task using the worker slot claimed by admitTask.
+	go func() {
+		defer s.wg.Done()
+		s.doPowerCapTask(task.TaskID)
+	}()
 
 	rsp := model.PowerCapTaskCreation{
 		TaskID: task.TaskID,
@@ -237,12 +398,12 @@ func PatchPowerCap(parameters model.PowerCapPatchParameter) (pb model.Passback) 
 }
 
 // Get all of the existing power capping tasks
-func GetPowerCap() (pb model.Passback) {
+func (s *PowerCapService) GetPowerCap() (pb model.Passback) {
 	// Get all tasks
-	tasks, err := GLOB.DSP.GetAllPowerCapTasks()
+	tasks, err := s.dsp.GetAllPowerCapTasks()
 	if err != nil {
 		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving all power cap tasks")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving all power cap tasks")
 		return
 	}
 
@@ -254,10 +415,10 @@ func GetPowerCap() (pb model.Passback) {
 		var ops []model.PowerCapOperation
 		// Compressed tasks don't have operations anymore. No need to look them up.
 		if !task.IsCompressed {
-			ops, err = GLOB.DSP.GetAllPowerCapOperationsForTask(task.TaskID)
+			ops, err = s.dsp.GetAllPowerCapOperationsForTask(task.TaskID)
 			if err != nil {
 				pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap operations")
+				s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap operations")
 				return
 			}
 		}
@@ -271,28 +432,28 @@ func GetPowerCap() (pb model.Passback) {
 }
 
 // Get a specific power capping task
-func GetPowerCapQuery(taskID uuid.UUID) (pb model.Passback) {
+func (s *PowerCapService) GetPowerCapQuery(taskID uuid.UUID) (pb model.Passback) {
 	var ops []model.PowerCapOperation
 	// Get the task
-	task, err := GLOB.DSP.GetPowerCapTask(taskID)
+	task, err := s.dsp.GetPowerCapTask(taskID)
 	if err != nil {
 		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap task")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap task")
 		return
 	}
 	if task == nil {
 		err := errors.New("TaskID does not exist")
 		pb = model.BuildErrorPassback(http.StatusNotFound, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap task")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap task")
 		return
 	}
 	// Compressed tasks don't have operations anymore. No need to look them up.
 	if !task.IsCompressed {
 		// Get the operations for the task
-		ops, err = GLOB.DSP.GetAllPowerCapOperationsForTask(taskID)
+		ops, err = s.dsp.GetAllPowerCapOperationsForTask(taskID)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap operations")
+			s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving power cap operations")
 			return
 		}
 	}
@@ -382,7 +543,7 @@ func buildPowerCapResponse(task model.PowerCapTask, ops []model.PowerCapOperatio
 }
 
 // Main worker function for executing power capping tasks.
-func doPowerCapTask(taskID uuid.UUID) {
+func (s *PowerCapService) doPowerCapTask(taskID uuid.UUID) {
 	var err error
 	var taskIsPatch bool
 	var xnames []string
@@ -390,23 +551,23 @@ func doPowerCapTask(taskID uuid.UUID) {
 	patchParametersMap := make(map[string]map[string]int)
 	fname := "doPowerCapTask"
 
-	task, err := GLOB.DSP.GetPowerCapTask(taskID)
+	task, err := s.dsp.GetPowerCapTask(taskID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Cannot retrieve power capping task, cannot generate operations")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Cannot retrieve power capping task, cannot generate operations")
 		return
 	}
 
 	if task == nil {
-		logger.Log.WithField("taskID", taskID).Info("Power capping task no longer exists")
+		s.logger.WithField("taskID", taskID).Info("Power capping task no longer exists")
 		return
 	}
 
-	defer logger.Log.Infof("Power Capping Task %s Completed (%s)",
-		task.TaskID.String(), GLOB.PodName)
+	defer s.logger.Infof("Power Capping Task %s Completed (%s)",
+		task.TaskID.String(), s.podName)
 
 	if task.Type == model.PowerCapTaskTypePatch {
-		logger.Log.Infof("Starting Power Capping Patch Task %s - %v (%s)",
-			task.TaskID.String(), *task.PatchParameters, GLOB.PodName)
+		s.logger.Infof("Starting Power Capping Patch Task %s - %v (%s)",
+			task.TaskID.String(), *task.PatchParameters, s.podName)
 		taskIsPatch = true
 		for _, param := range task.PatchParameters.Components {
 			xnames = append(xnames, param.Xname)
@@ -420,8 +581,8 @@ func doPowerCapTask(taskID uuid.UUID) {
 			patchParametersMap[param.Xname] = ctlMap
 		}
 	} else {
-		logger.Log.Infof("Starting Power Capping Snapshot Task %s - %v (%s)",
-			task.TaskID.String(), *task.SnapshotParameters, GLOB.PodName)
+		s.logger.Infof("Starting Power Capping Snapshot Task %s - %v (%s)",
+			task.TaskID.String(), *task.SnapshotParameters, s.podName)
 		xnames = task.SnapshotParameters.Xnames
 	}
 
@@ -433,7 +594,7 @@ func doPowerCapTask(taskID uuid.UUID) {
 			errormsg += badxname + " "
 		}
 		err := errors.New(errormsg)
-		logrus.WithFields(logrus.Fields{"ERROR": err, "xnames": badXnames}).Error("Invalid xnames detected")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "xnames": badXnames}).Error("Invalid xnames detected")
 		for _, id := range badXnames {
 			// Create failures for each invalid xname
 			op := model.NewPowerCapOperation(task.TaskID, task.Type)
@@ -441,26 +602,26 @@ func doPowerCapTask(taskID uuid.UUID) {
 			op.Component.Xname = id
 			op.Component.Error = "Invalid xname"
 			task.OperationIDs = append(task.OperationIDs, op.OperationID)
-			err = GLOB.DSP.StorePowerCapOperation(op)
+			err = s.dsp.StorePowerCapOperation(op)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
 			}
 		}
 	}
 	if len(goodXnames) == 0 {
 		// All xnames were invalid
 		err = errors.New("No xnames to operate on")
-		logrus.WithFields(logrus.Fields{"ERROR": err}).Error("No xnames to operate on")
-		compressAndCompleteTask(*task)
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("No xnames to operate on")
+		s.compressAndCompleteTask(*task)
 		return
 	}
 	// Call again to remove any duplicates
 	betterXnames, _ := xnametypes.ValidateCompIDs(goodXnames, false)
 
 	// Verify xnames exist in HSM
-	hsmData, err := GLOB.HSM.FillHSMData(betterXnames)
+	hsmData, err := s.hsm.FillHSMData(betterXnames)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving HSM data")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving HSM data")
 		// Failed to get data from HSM. Fail everything.
 		for _, id := range betterXnames {
 			op := model.NewPowerCapOperation(task.TaskID, task.Type)
@@ -468,9 +629,9 @@ func doPowerCapTask(taskID uuid.UUID) {
 			op.Component.Xname = id
 			op.Component.Error = "Error retrieving HSM data"
 			task.OperationIDs = append(task.OperationIDs, op.OperationID)
-			err = GLOB.DSP.StorePowerCapOperation(op)
+			err = s.dsp.StorePowerCapOperation(op)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
 			}
 		}
 	} else {
@@ -484,9 +645,9 @@ func doPowerCapTask(taskID uuid.UUID) {
 					op.Component.Xname = id
 					op.Component.Error = "Xname not found in HSM"
 					task.OperationIDs = append(task.OperationIDs, op.OperationID)
-					err = GLOB.DSP.StorePowerCapOperation(op)
+					err = s.dsp.StorePowerCapOperation(op)
 					if err != nil {
-						logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
+						s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
 					}
 				}
 			}
@@ -510,9 +671,9 @@ func doPowerCapTask(taskID uuid.UUID) {
 						op.Status = model.PowerCapOpStatusFailed
 						op.Component.Error = "Skipping undefined control '" + name + "'"
 						task.OperationIDs = append(task.OperationIDs, op.OperationID)
-						err = GLOB.DSP.StorePowerCapOperation(op)
+						err = s.dsp.StorePowerCapOperation(op)
 						if err != nil {
-							logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
+							s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
 						}
 					} else {
 						found = true
@@ -651,22 +812,22 @@ func doPowerCapTask(taskID uuid.UUID) {
 				goodOps = append(goodOps, op)
 			}
 			task.OperationIDs = append(task.OperationIDs, op.OperationID)
-			err = GLOB.DSP.StorePowerCapOperation(op)
+			err = s.dsp.StorePowerCapOperation(op)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
 			}
 		}
 	}
 
 	// Everything failed. We're done here.
 	if len(goodOps) == 0 {
-		compressAndCompleteTask(*task)
+		s.compressAndCompleteTask(*task)
 		return
 	}
 	task.TaskStatus = model.PowerCapTaskStatusInProgress
-	err = GLOB.DSP.StorePowerCapTask(*task)
+	err = s.dsp.StorePowerCapTask(*task)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping task")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping task")
 	}
 
 	// Repeated and frequent power caps to the same BMCs is not
@@ -681,7 +842,7 @@ func doPowerCapTask(taskID uuid.UUID) {
 
 	// Create TRS task list
 	trsTaskMap := make(map[uuid.UUID]model.PowerCapOperation)
-	trsTaskList := GLOB.RFTloc.CreateTaskList(GLOB.BaseTRSTask, len(goodOps))
+	trsTaskList := s.rfTloc.CreateTaskList(&s.baseTRSTask, len(goodOps))
 	trsTaskIdx := 0
 	for _, op := range goodOps {
 		trsTaskMap[trsTaskList[trsTaskIdx].GetID()] = op
@@ -700,15 +861,15 @@ func doPowerCapTask(taskID uuid.UUID) {
 			payload, _ := generatePowerCapPayload(op)
 			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, "https://"+path, bytes.NewBuffer(payload))
 			trsTaskList[trsTaskIdx].Request.Header.Set("Content-Type", "application/json")
-			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", GLOB.BaseTRSTask.ServiceName)
+			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", s.baseTRSTask.ServiceName)
 		} else {
 			trsTaskList[trsTaskIdx].Request.URL, _ = url.Parse("https://" + op.RfFQDN + op.PowerCapURI)
 		}
 		// Vault enabled?
-		if GLOB.VaultEnabled {
-			user, pw, err := GLOB.CS.GetControllerCredentials(op.Component.Xname)
+		if s.vaultEnabled {
+			user, pw, err := s.cs.GetControllerCredentials(op.Component.Xname)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Unable to get credentials for " + op.Component.Xname)
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Unable to get credentials for " + op.Component.Xname)
 			} // Retry credentials? Fail operation here? For now, just let it fail with empty credentials
 			if !(user == "" && pw == "") {
 				trsTaskList[trsTaskIdx].Request.SetBasicAuth(user, pw)
@@ -718,13 +879,13 @@ func doPowerCapTask(taskID uuid.UUID) {
 	}
 
 	if len(trsTaskList) > 0 {
-		logger.Log.Infof("%s: Initiating %d/%d power cap requests to BMCs "+
+		s.logger.Infof("%s: Initiating %d/%d power cap requests to BMCs "+
 			"(timeout %v) (%s)", fname, trsTaskIdx, len(goodOps),
-			GLOB.BaseTRSTask.Timeout, GLOB.PodName)
+			s.baseTRSTask.Timeout, s.podName)
 
-		rchan, err := GLOB.RFTloc.Launch(trsTaskList)
+		rchan, err := s.rfTloc.Launch(trsTaskList)
 		if err != nil {
-			logrus.Error(err)
+			s.logger.Error(err)
 		}
 		for range trsTaskList {
 			var taskErr error
@@ -782,7 +943,7 @@ func doPowerCapTask(taskID uuid.UUID) {
 						case int: // noop - no conversion needed
 						default: // unexpected type, set to zero
 							*pwrCtl.PowerConsumedWatts = int(0)
-							logger.Log.WithFields(logrus.Fields{"type": reflect.TypeOf(*pwrCtl.PowerConsumedWatts), "value": *pwrCtl.PowerConsumedWatts}).Errorf("Unexpected type/value detected for PowerConsumedWatts, setting to 0\n")
+							s.logger.WithFields(logrus.Fields{"type": reflect.TypeOf(*pwrCtl.PowerConsumedWatts), "value": *pwrCtl.PowerConsumedWatts}).Errorf("Unexpected type/value detected for PowerConsumedWatts, setting to 0\n")
 						}
 					}
 				}
@@ -790,7 +951,7 @@ func doPowerCapTask(taskID uuid.UUID) {
 			if taskErr != nil {
 				op.Status = model.PowerCapOpStatusFailed
 				op.Component.Error = taskErr.Error()
-				logger.Log.WithFields(logrus.Fields{"ERROR": taskErr, "URI": tdone.Request.URL.String()}).Error("Redfish request failed")
+				s.logger.WithFields(logrus.Fields{"ERROR": taskErr, "URI": tdone.Request.URL.String()}).Error("Redfish request failed")
 			} else if taskIsPatch {
 				op.Status = model.PowerCapOpStatusSucceeded
 			} else {
@@ -798,24 +959,24 @@ func doPowerCapTask(taskID uuid.UUID) {
 				if err != nil {
 					op.Status = model.PowerCapOpStatusFailed
 					op.Component.Error = err.Error()
-					logger.Log.WithFields(logrus.Fields{"ERROR": err, "URI": tdone.Request.URL.String()}).Error("Redfish request failed")
+					s.logger.WithFields(logrus.Fields{"ERROR": err, "URI": tdone.Request.URL.String()}).Error("Redfish request failed")
 				} else {
 					op.Status = model.PowerCapOpStatusSucceeded
 				}
 			}
-			err = GLOB.DSP.StorePowerCapOperation(op)
+			err = s.dsp.StorePowerCapOperation(op)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
 			}
 		}
-		GLOB.RFTloc.Close(trsTaskList)
+		s.rfTloc.Close(trsTaskList)
 		close(rchan)
-		logger.Log.Infof("%s: Done processing BMC responses (%s)",
-			fname, GLOB.PodName)
+		s.logger.Infof("%s: Done processing BMC responses (%s)",
+			fname, s.podName)
 	}
 
 	// Task Complete
-	compressAndCompleteTask(*task)
+	s.compressAndCompleteTask(*task)
 	return
 }
 
@@ -1006,13 +1167,13 @@ func isHpeApollo6500(powerURL string) bool {
 	return false
 }
 
-// Checks all of the power cap records in etcd and does the following deletes
-// records that have expired.
-func powerCapReaper() {
+// Reap checks all power cap records in storage and deletes expired or
+// overflow completed records.
+func (s *PowerCapService) Reap() {
 	// Get all power cap tasks
-	tasks, err := GLOB.DSP.GetAllPowerCapTasks()
+	tasks, err := s.dsp.GetAllPowerCapTasks()
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error retreiving power cap tasks")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error retreiving power cap tasks")
 		return
 	}
 	if len(tasks) == 0 {
@@ -1025,20 +1186,20 @@ func powerCapReaper() {
 		expired := task.AutomaticExpirationTime.Before(time.Now())
 		if expired {
 			// Get the operations for the power cap task
-			ops, err := GLOB.DSP.GetAllPowerCapOperationsForTask(task.TaskID)
+			ops, err := s.dsp.GetAllPowerCapOperationsForTask(task.TaskID)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving operations for power cap task, %s.", task.TaskID.String())
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving operations for power cap task, %s.", task.TaskID.String())
 				continue
 			}
 			for _, op := range ops {
-				err = GLOB.DSP.DeletePowerCapOperation(task.TaskID, op.OperationID)
+				err = s.dsp.DeletePowerCapOperation(task.TaskID, op.OperationID)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting operation, %s, for power cap task, %s.", op.OperationID.String(), task.TaskID.String())
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting operation, %s, for power cap task, %s.", op.OperationID.String(), task.TaskID.String())
 				}
 			}
-			err = GLOB.DSP.DeletePowerCapTask(task.TaskID)
+			err = s.dsp.DeletePowerCapTask(task.TaskID)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting power cap task, %s.", task.TaskID.String())
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting power cap task, %s.", task.TaskID.String())
 			}
 		} else if task.TaskStatus == model.PowerCapTaskStatusCompleted {
 			numComplete++
@@ -1046,20 +1207,20 @@ func powerCapReaper() {
 			// upon completion (probably because it was stored by an older version
 			// of PCS).
 			if !task.IsCompressed {
-				compressAndCompleteTask(task)
+				s.compressAndCompleteTask(task)
 			}
 		}
 	}
 
-	if GLOB.MaxNumCompleted <= 0 {
+	if s.maxNumCompleted <= 0 {
 		// No limit
 		return
 	}
 
 	// Additionally, delete records if we've exceeded our maximum.
-	numDelete := numComplete - GLOB.MaxNumCompleted
+	numDelete := numComplete - s.maxNumCompleted
 	if numDelete > 0 {
-		logger.Log.Infof("Deleting %d overflow record(s)", numDelete)
+		s.logger.Infof("Deleting %d overflow record(s)", numDelete)
 		// Find the oldest 'numDelete' records and delete them.
 		tasksToDelete := make([]*model.PowerCapTask, numDelete)
 		for t, task := range tasks {
@@ -1088,20 +1249,20 @@ func powerCapReaper() {
 		}
 		for _, task := range tasksToDelete {
 			// Get the operations for the power cap task
-			ops, err := GLOB.DSP.GetAllPowerCapOperationsForTask(task.TaskID)
+			ops, err := s.dsp.GetAllPowerCapOperationsForTask(task.TaskID)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving operations for power cap task, %s.", task.TaskID.String())
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving operations for power cap task, %s.", task.TaskID.String())
 				continue
 			}
 			for _, op := range ops {
-				err = GLOB.DSP.DeletePowerCapOperation(task.TaskID, op.OperationID)
+				err = s.dsp.DeletePowerCapOperation(task.TaskID, op.OperationID)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting operation, %s, for power cap task, %s.", op.OperationID.String(), task.TaskID.String())
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting operation, %s, for power cap task, %s.", op.OperationID.String(), task.TaskID.String())
 				}
 			}
-			err = GLOB.DSP.DeletePowerCapTask(task.TaskID)
+			err = s.dsp.DeletePowerCapTask(task.TaskID)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting power cap task, %s.", task.TaskID.String())
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting power cap task, %s.", task.TaskID.String())
 			}
 		}
 	}
@@ -1110,11 +1271,11 @@ func powerCapReaper() {
 // Compress the completed Power Cap task by adding all of the relevant
 // operation data to the task for storage and deleting the operations.
 // Keep only what is needed.
-func compressAndCompleteTask(task model.PowerCapTask) {
+func (s *PowerCapService) compressAndCompleteTask(task model.PowerCapTask) {
 	// Get the operations for the power cap task
-	ops, err := GLOB.DSP.GetAllPowerCapOperationsForTask(task.TaskID)
+	ops, err := s.dsp.GetAllPowerCapOperationsForTask(task.TaskID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving operations for power cap task, %s.", task.TaskID.String())
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving operations for power cap task, %s.", task.TaskID.String())
 		return
 	}
 	// Build the response struct
@@ -1123,16 +1284,16 @@ func compressAndCompleteTask(task model.PowerCapTask) {
 	task.Components = rsp.Components
 	task.TaskStatus = model.PowerCapTaskStatusCompleted
 	task.IsCompressed = true
-	err = GLOB.DSP.StorePowerCapTask(task)
+	err = s.dsp.StorePowerCapTask(task)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping task")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping task")
 		// Don't delete the operations if we were unsuccessful storing the task.
 		return
 	}
 	for _, op := range ops {
-		err = GLOB.DSP.DeletePowerCapOperation(task.TaskID, op.OperationID)
+		err = s.dsp.DeletePowerCapOperation(task.TaskID, op.OperationID)
 		if err != nil {
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting operation, %s, for power cap task, %s.", op.OperationID.String(), task.TaskID.String())
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting operation, %s, for power cap task, %s.", op.OperationID.String(), task.TaskID.String())
 		}
 	}
 	return

@@ -25,32 +25,17 @@ package credstore
 import (
 	"time"
 
-	compcredentials "github.com/Cray-HPE/hms-compcredentials"
 	"github.com/sirupsen/logrus"
 )
 
-type CREDSTORE_GLOBALS struct {
-	Logger            *logrus.Logger
-	Running           *bool
+type VaultConfig struct {
+	Logger            logrus.Ext1FieldLogger
 	CredCacheDuration int
 	VaultKeypath      string
-	credStoreReady    bool
-	credsCacheMap     map[string]CompCredCached
-	credStore         *compcredentials.CompCredStore
 }
 
 type CompCredCached struct {
 	User   string
 	Pw     string
 	Expire time.Time
-}
-
-func (g *CREDSTORE_GLOBALS) NewGlobals(logger *logrus.Logger,
-	running *bool,
-	credCacheDuration int,
-	keypath string) {
-	g.Logger = logger
-	g.Running = running
-	g.CredCacheDuration = credCacheDuration
-	g.VaultKeypath = keypath
 }
