@@ -77,6 +77,7 @@ type pcsConfig struct {
 	jawsMonitor            bool
 	jawsMonitorInterval    int
 	jawsInsecureSkipVerify bool
+	disableHardwareHTTPS   bool
 }
 
 // etcdConfig holds the configuration for the ETCD storage (if that is used).

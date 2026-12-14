@@ -166,7 +166,7 @@ func (m *PowerStatusMonitor) JawsLoad(xname string, FQDN string, authUser string
 	var req *retryablehttp.Request
 
 	// jaws/monitor/outlets
-	jurl, err := url.Parse("https://" + FQDN + "/jaws/monitor/outlets")
+	jurl, err := m.urlBuilder.Build(FQDN, "/jaws/monitor/outlets")
 	if err != nil {
 		m.logger.Error(err)
 		markUnavailable(err.Error())

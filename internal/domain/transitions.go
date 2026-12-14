@@ -40,6 +40,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -130,6 +131,7 @@ type TransitionConfig struct {
 	ExpireTimeMins  int
 	PodName         string
 	Logger          logrus.Ext1FieldLogger
+	URLBuilder      endpoint.URLBuilder
 }
 
 type TransitionService struct {
@@ -143,6 +145,7 @@ type TransitionService struct {
 	expireTimeMins  int
 	podName         string
 	logger          logrus.Ext1FieldLogger
+	urlBuilder      endpoint.URLBuilder
 
 	mu      sync.Mutex
 	ctx     context.Context
@@ -181,6 +184,7 @@ func NewTransitionService(cfg TransitionConfig) (*TransitionService, error) {
 		expireTimeMins:  cfg.ExpireTimeMins,
 		podName:         cfg.PodName,
 		logger:          cfg.Logger,
+		urlBuilder:      cfg.URLBuilder,
 	}, nil
 }
 
@@ -970,6 +974,20 @@ func (s *TransitionService) doTransition(ctx context.Context, transitionID uuid.
 				continue
 			}
 
+			actionURL, err := s.urlBuilder.BuildString(comp.HSMData.RfFQDN, comp.HSMData.PowerActionURI)
+			if err != nil {
+				comp.Task.Status = model.TransitionTaskStatusFailed
+				comp.Task.StatusDesc = "Failed to construct power action URL"
+				comp.Task.Error = err.Error()
+				depErrMsg := fmt.Sprintf("Failed to apply transition, %s, to dependency, %s.", powerAction, comp.Task.Xname)
+				s.failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+				err = s.dsp.StoreTransitionTask(*comp.Task)
+				if err != nil {
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				}
+				continue
+			}
+
 			comp.Task.StatusDesc = "Applying transition, " + powerAction
 			comp.Task.State = model.TaskState_Sending
 			comp.Task.Operation = powerActionOp
@@ -980,7 +998,7 @@ func (s *TransitionService) doTransition(ctx context.Context, transitionID uuid.
 			if isJawsURI(comp.HSMData.PowerActionURI) {
 				method = "PATCH"
 			}
-			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, "https://"+comp.HSMData.RfFQDN+comp.HSMData.PowerActionURI, bytes.NewBuffer([]byte(payload)))
+			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, actionURL, bytes.NewBuffer([]byte(payload)))
 			trsTaskList[trsTaskIdx].Request.Header.Set("Content-Type", "application/json")
 			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", s.baseTRSTask.ServiceName)
 			// Vault enabled?
