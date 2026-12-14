@@ -111,6 +111,8 @@ func createRootCommand(pcs *pcsConfig, etcd *etcdConfig, postgres *storage.Postg
 	rootCommand.Flags().IntVar(&pcs.maxNumCompleted, "max-num-completed", defaultMaxNumCompleted, "Maximum number of completed records to keep.")
 	rootCommand.Flags().IntVar(&pcs.expireTimeMins, "expire-time-mins", defaultExpireTimeMins, "The time, in mins, to keep completed records.")
 
+	rootCommand.Flags().BoolVar(&pcs.disableHardwareHTTPS, "disable-hardware-https", false, "Use HTTP instead of HTTPS for requests to hardware endpoints (BMCs and PDU controllers)")
+
 	rootCommand.Flags().BoolVar(&pcs.jawsMonitor, "jaws-monitor", false, "Enable JAWS PDU monitoring")
 	rootCommand.Flags().IntVar(&pcs.jawsMonitorInterval, "jaws-monitor-interval", 30, "Interval in seconds between JAWS PDU monitoring polls")
 	rootCommand.Flags().BoolVar(&pcs.jawsInsecureSkipVerify, "jaws-insecure-skip-verify", false, "Skip TLS certificate verification for JAWS PDUs")

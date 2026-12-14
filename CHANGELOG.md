@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `DISABLE_HARDWARE_HTTPS` (`--disable-hardware-https`) to send requests
+  to hardware endpoints (BMCs and PDU controllers) over HTTP instead of HTTPS.
+
 ## [2.15.0] - 2026-11-30
 
 ### Changed
