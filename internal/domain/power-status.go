@@ -43,6 +43,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	pcshsm "github.com/openchami/power-control/v2/internal/hsm"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -106,6 +107,7 @@ type PowerStatusConfig struct {
 	MaxIdleConnsPerHost int
 	MasterInterval      int
 	Jaws                JawsConfig
+	URLBuilder          endpoint.URLBuilder
 }
 
 // PowerStatusMonitor owns hardware power status polling, the in-memory
@@ -125,6 +127,7 @@ type PowerStatusMonitor struct {
 	maxIdleConnsPerHost int
 	masterInterval      int
 	jawsConfig          JawsConfig
+	urlBuilder          endpoint.URLBuilder
 
 	// Guards hwStateMap and the PSComp fields of its entries. The map is
 	// accessed by monitorHW() and JAWS PDU polling via updateHWState().
@@ -210,6 +213,7 @@ func NewPowerStatusMonitor(cfg PowerStatusConfig) (*PowerStatusMonitor, error) {
 		maxIdleConnsPerHost: maxIdleConnsPerHost,
 		masterInterval:      masterInterval,
 		jawsConfig:          jawsCfg,
+		urlBuilder:          cfg.URLBuilder,
 		hwStateMap:          make(map[string]*componentPowerInfo),
 	}
 	m.sampleIntervalNanos.Store(int64(cfg.SampleInterval))
@@ -567,7 +571,6 @@ func (m *PowerStatusMonitor) getStatusCode(tp *taskrun.HttpTask) int {
 
 // Fetch actual hardware status from hardware.
 func (m *PowerStatusMonitor) getHWStatesFromHW() error {
-	var url string
 	var rspErr error
 	var powerState pcsmodel.PowerStateFilter
 
@@ -653,9 +656,12 @@ func (m *PowerStatusMonitor) getHWStatesFromHW() error {
 			} else if isJawsURI(v.HSMData.PowerStatusURI) && m.JawsMonitorEnabled() {
 				taskList[taskIX].Ignore = true
 				taskIX++
+			} else if statusURL, err := m.urlBuilder.BuildString(v.HSMData.RfFQDN, v.HSMData.PowerStatusURI); err != nil {
+				m.logger.Warnf("%s: Unable to build power status URL for %s: %v", fname, k, err)
+				taskList[taskIX].Ignore = true
+				taskIX++
 			} else {
-				url = "https://" + v.HSMData.RfFQDN + v.HSMData.PowerStatusURI
-				taskList[taskIX].Request, _ = http.NewRequest(http.MethodGet, url, nil)
+				taskList[taskIX].Request, _ = http.NewRequest(http.MethodGet, statusURL, nil)
 				taskList[taskIX].Request.SetBasicAuth(v.BmcUsername, v.BmcPassword)
 				taskList[taskIX].Request.Header.Set("Accept", "*/*")
 

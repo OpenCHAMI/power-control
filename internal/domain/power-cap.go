@@ -31,7 +31,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"path"
 	"reflect"
 	"strconv"
@@ -45,6 +44,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
@@ -206,6 +206,7 @@ type PowerCapConfig struct {
 	ExpireTimeMins  int
 	PodName         string
 	Logger          logrus.Ext1FieldLogger
+	URLBuilder      endpoint.URLBuilder
 }
 
 type PowerCapService struct {
@@ -219,6 +220,7 @@ type PowerCapService struct {
 	expireTimeMins  int
 	podName         string
 	logger          logrus.Ext1FieldLogger
+	urlBuilder      endpoint.URLBuilder
 
 	mu      sync.Mutex
 	ctx     context.Context
@@ -257,6 +259,7 @@ func NewPowerCapService(cfg PowerCapConfig) (*PowerCapService, error) {
 		expireTimeMins:  cfg.ExpireTimeMins,
 		podName:         cfg.PodName,
 		logger:          cfg.Logger,
+		urlBuilder:      cfg.URLBuilder,
 	}, nil
 }
 
@@ -845,25 +848,38 @@ func (s *PowerCapService) doPowerCapTask(taskID uuid.UUID) {
 	trsTaskList := s.rfTloc.CreateTaskList(&s.baseTRSTask, len(goodOps))
 	trsTaskIdx := 0
 	for _, op := range goodOps {
+		method := http.MethodGet
+		uri := op.PowerCapURI
+		if taskIsPatch {
+			method = http.MethodPatch
+			if isHpeApollo6500(op.PowerCapURI) {
+				// Apollo 6500's use a POST operation to set power limits
+				method = http.MethodPost
+				uri = op.PowerCapTargetURI
+			}
+		}
+		capURL, err := s.urlBuilder.Build(op.RfFQDN, uri)
+		if err != nil {
+			// Leave this op out of the TRS task list; it is recorded as
+			// failed and picked up by compressAndCompleteTask.
+			op.Status = model.PowerCapOpStatusFailed
+			op.Component.Error = "Invalid power cap URL: " + err.Error()
+			s.logger.WithFields(logrus.Fields{"ERROR": err, "xname": op.Component.Xname}).Error("Unable to build power cap URL")
+			if err = s.dsp.StorePowerCapOperation(op); err != nil {
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing power capping operation")
+			}
+			continue
+		}
+
 		trsTaskMap[trsTaskList[trsTaskIdx].GetID()] = op
 		trsTaskList[trsTaskIdx].CPolicy.Retry.Retries = 3
 		if taskIsPatch {
-			var method string
-			var path string
-			if isHpeApollo6500(op.PowerCapURI) {
-				// Apollo 6500's use a POST operation to set power limits
-				method = "POST"
-				path = op.RfFQDN + op.PowerCapTargetURI
-			} else {
-				method = "PATCH"
-				path = op.RfFQDN + op.PowerCapURI
-			}
 			payload, _ := generatePowerCapPayload(op)
-			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, "https://"+path, bytes.NewBuffer(payload))
+			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, capURL.String(), bytes.NewBuffer(payload))
 			trsTaskList[trsTaskIdx].Request.Header.Set("Content-Type", "application/json")
 			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", s.baseTRSTask.ServiceName)
 		} else {
-			trsTaskList[trsTaskIdx].Request.URL, _ = url.Parse("https://" + op.RfFQDN + op.PowerCapURI)
+			trsTaskList[trsTaskIdx].Request.URL = capURL
 		}
 		// Vault enabled?
 		if s.vaultEnabled {
@@ -877,6 +893,8 @@ func (s *PowerCapService) doPowerCapTask(taskID uuid.UUID) {
 		}
 		trsTaskIdx++
 	}
+	// Shrink the task list in case some operations were left out.
+	trsTaskList = trsTaskList[:trsTaskIdx]
 
 	if len(trsTaskList) > 0 {
 		s.logger.Infof("%s: Initiating %d/%d power cap requests to BMCs "+
