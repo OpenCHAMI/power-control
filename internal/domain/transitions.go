@@ -24,12 +24,14 @@ package domain
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	base "github.com/Cray-HPE/hms-base/v2"
@@ -37,9 +39,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
+	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/hsm"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
+	"github.com/openchami/power-control/v2/internal/storage"
+	"github.com/openchami/power-control/v2/internal/taskrun"
 )
 
 type TransitionComponent struct {
@@ -62,7 +66,7 @@ type PowerSupply struct {
 	State model.PowerStateFilter
 }
 
-var PowerSequenceFull = []PowerSeqElem{
+var powerSequenceFull = []PowerSeqElem{
 	{
 		Action:    "gracefulshutdown",
 		CompTypes: []xnametypes.HMSType{xnametypes.Node},
@@ -113,28 +117,191 @@ var PowerSequenceFull = []PowerSeqElem{
 	},
 }
 
-func GetTransition(transitionID uuid.UUID) (pb model.Passback) {
+type TransitionConfig struct {
+	// BaseTRSTask is used as a read-only template; CreateTaskList clones its
+	// underlying Request for each outgoing batch.
+	BaseTRSTask     taskrun.HttpTask
+	TaskRunner      taskrun.TrsAPI
+	Storage         storage.StorageProvider
+	HSM             hsm.HSMProvider
+	Credentials     credstore.CredStoreProvider
+	VaultEnabled    bool
+	MaxNumCompleted int
+	ExpireTimeMins  int
+	PodName         string
+	Logger          logrus.Ext1FieldLogger
+}
+
+type TransitionService struct {
+	baseTRSTask     taskrun.HttpTask
+	rfTloc          taskrun.TrsAPI
+	dsp             storage.StorageProvider
+	hsm             hsm.HSMProvider
+	cs              credstore.CredStoreProvider
+	vaultEnabled    bool
+	maxNumCompleted int
+	expireTimeMins  int
+	podName         string
+	logger          logrus.Ext1FieldLogger
+
+	mu      sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stopped bool
+	wg      sync.WaitGroup
+}
+
+func NewTransitionService(cfg TransitionConfig) (*TransitionService, error) {
+	if cfg.Storage == nil {
+		return nil, errors.New("must supply valid storage provider")
+	}
+	if cfg.HSM == nil {
+		return nil, errors.New("must supply valid HSM handle")
+	}
+	if cfg.VaultEnabled && cfg.Credentials == nil {
+		return nil, errors.New("must supply valid credential store handle when vault is enabled")
+	}
+	if cfg.TaskRunner == nil {
+		return nil, errors.New("must supply valid task runner service handle")
+	}
+	if cfg.BaseTRSTask.Request == nil {
+		return nil, errors.New("must supply valid base TRS task")
+	}
+	if cfg.Logger == nil {
+		return nil, errors.New("must supply valid logger")
+	}
+	return &TransitionService{
+		baseTRSTask:     cfg.BaseTRSTask,
+		rfTloc:          cfg.TaskRunner,
+		dsp:             cfg.Storage,
+		hsm:             cfg.HSM,
+		cs:              cfg.Credentials,
+		vaultEnabled:    cfg.VaultEnabled,
+		maxNumCompleted: cfg.MaxNumCompleted,
+		expireTimeMins:  cfg.ExpireTimeMins,
+		podName:         cfg.PodName,
+		logger:          cfg.Logger,
+	}, nil
+}
+
+// Start launches the background transition records reaper and binds in-flight
+// transition workers to ctx. Calling Start while already running is a no-op.
+func (s *TransitionService) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.ctx = runCtx
+	s.cancel = cancel
+	s.stopped = false
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runReaper(runCtx)
+	}()
+}
+
+// Stop cancels the service context and waits for the reaper and all in-flight
+// transition workers to exit.
+func (s *TransitionService) Stop() {
+	s.mu.Lock()
+	s.stopped = true
+	cancel := s.cancel
+	s.cancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+}
+
+func (s *TransitionService) isStopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped || (s.ctx != nil && s.ctx.Err() != nil)
+}
+
+func (s *TransitionService) runReaper(ctx context.Context) {
+	s.logger.Debug("Starting transition records reaper.")
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.Reap()
+		}
+	}
+}
+
+func (s *TransitionService) launchTransition(transitionID uuid.UUID) {
+	s.mu.Lock()
+	if s.stopped || (s.ctx != nil && s.ctx.Err() != nil) {
+		s.mu.Unlock()
+		s.logger.Infof("Skipping launch of transition %s because service is shutting down", transitionID.String())
+		return
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		s.doTransition(ctx, transitionID)
+	}()
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (s *TransitionService) CreateTransition(parameters model.TransitionParameter) model.Passback {
+	transition, err := model.ToTransition(parameters, s.expireTimeMins)
+	if err != nil {
+		pb := model.BuildErrorPassback(http.StatusBadRequest, err)
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Invalid operation")
+		return pb
+	}
+	return s.TriggerTransition(transition)
+}
+
+func (s *TransitionService) GetTransition(transitionID uuid.UUID) (pb model.Passback) {
 	var tasks []model.TransitionTask
 	// Get the transition
-	transition, _, err := GLOB.DSP.GetTransition(transitionID)
+	transition, _, err := s.dsp.GetTransition(transitionID)
 	if err != nil {
 		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
 		return
 	}
 	if transition == nil {
 		err := errors.New("TransitionID does not exist")
 		pb = model.BuildErrorPassback(http.StatusNotFound, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
 		return
 	}
 	// Compressed transitions don't have tasks anymore. No need to look them up.
 	if !transition.IsCompressed {
 		// Get the tasks for the transition
-		tasks, err = GLOB.DSP.GetAllTasksForTransition(transitionID)
+		tasks, err = s.dsp.GetAllTasksForTransition(transitionID)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition tasks")
+			s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition tasks")
 			return
 		}
 	}
@@ -146,12 +313,12 @@ func GetTransition(transitionID uuid.UUID) (pb model.Passback) {
 	return
 }
 
-func GetTransitionStatuses() (pb model.Passback) {
+func (s *TransitionService) GetTransitionStatuses() (pb model.Passback) {
 	// Get all transitions
-	transitions, err := GLOB.DSP.GetAllTransitions()
+	transitions, err := s.dsp.GetAllTransitions()
 	if err != nil {
 		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transitions")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transitions")
 		return
 	}
 
@@ -163,10 +330,10 @@ func GetTransitionStatuses() (pb model.Passback) {
 		var tasks []model.TransitionTask
 		// Compressed transitions don't have tasks anymore. No need to look them up.
 		if !transition.IsCompressed {
-			tasks, err = GLOB.DSP.GetAllTasksForTransition(transition.TransitionID)
+			tasks, err = s.dsp.GetAllTasksForTransition(transition.TransitionID)
 			if err != nil {
 				pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-				logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition tasks")
+				s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition tasks")
 				return
 			}
 		}
@@ -181,19 +348,19 @@ func GetTransitionStatuses() (pb model.Passback) {
 
 // This uses Test-And-Set operations to signal an abort to prevent overwriting
 // another instance's store operation. Try a couple times before giving up.
-func AbortTransitionID(transitionID uuid.UUID) (pb model.Passback) {
+func (s *TransitionService) AbortTransitionID(transitionID uuid.UUID) (pb model.Passback) {
 	for retry := 0; retry < 3; retry++ {
 		// Get the transition
-		transition, transitionFirstPage, err := GLOB.DSP.GetTransition(transitionID)
+		transition, transitionFirstPage, err := s.dsp.GetTransition(transitionID)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
+			s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
 			return
 		}
 		if transition == nil {
 			err := errors.New("TransitionID does not exist")
 			pb = model.BuildErrorPassback(http.StatusNotFound, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
+			s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error retrieving transition")
 			return
 		}
 		if transition.Status == model.TransitionStatusCompleted {
@@ -208,10 +375,10 @@ func AbortTransitionID(transitionID uuid.UUID) (pb model.Passback) {
 		}
 		transition.Status = model.TransitionStatusAbortSignaled
 		// Use test and set to prevent overwriting another thread's store operation.
-		ok, err := GLOB.DSP.TASTransition(*transition, *transitionFirstPage)
+		ok, err := s.dsp.TASTransition(*transition, *transitionFirstPage)
 		if err != nil {
 			pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-			logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new transition")
+			s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new transition")
 			return
 		}
 		if ok {
@@ -223,22 +390,28 @@ func AbortTransitionID(transitionID uuid.UUID) (pb model.Passback) {
 
 	err := errors.New("Failed to signal abort")
 	pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-	logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing abort-signaled status")
+	s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing abort-signaled status")
 	return
 }
 
-func TriggerTransition(transition model.Transition) (pb model.Passback) {
+func (s *TransitionService) TriggerTransition(transition model.Transition) (pb model.Passback) {
+	if s.isStopping() {
+		err := errors.New("service is shutting down")
+		pb = model.BuildErrorPassback(http.StatusServiceUnavailable, err)
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Warn("Rejecting transition during shutdown")
+		return
+	}
 
 	// Store transition
-	err := GLOB.DSP.StoreTransition(transition)
+	err := s.dsp.StoreTransition(transition)
 	if err != nil {
 		pb = model.BuildErrorPassback(http.StatusInternalServerError, err)
-		logger.Log.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new transition")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "HttpStatusCode": pb.StatusCode}).Error("Error storing new transition")
 		return
 	}
 
 	// Start transition
-	go doTransition(transition.TransitionID)
+	s.launchTransition(transition.TransitionID)
 
 	rsp := model.TransitionCreation{
 		TransitionID: transition.TransitionID,
@@ -253,7 +426,10 @@ func TriggerTransition(transition model.Transition) (pb model.Passback) {
 ///////////////////////////
 
 // Main worker for executing transitions
-func doTransition(transitionID uuid.UUID) {
+func (s *TransitionService) doTransition(ctx context.Context, transitionID uuid.UUID) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var (
 		xnameHierarchy []string
 		isSoft         bool
@@ -263,38 +439,48 @@ func doTransition(transitionID uuid.UUID) {
 
 	fname := "doTransition"
 
-	tr, _, err := GLOB.DSP.GetTransition(transitionID)
+	tr, _, err := s.dsp.GetTransition(transitionID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Cannot retrieve transition, cannot generate tasks")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Cannot retrieve transition, cannot generate tasks")
 		return
 	}
 
 	if tr == nil {
-		logger.Log.WithField("transitionID", transitionID).Info("Transition no longer exists")
+		s.logger.WithField("transitionID", transitionID).Info("Transition no longer exists")
 		return
 	}
 
-	defer logger.Log.Infof("Transition %s Completed (%s)",
-		tr.TransitionID.String(), GLOB.PodName)
+	defer s.logger.Infof("Transition %s Completed (%s)",
+		tr.TransitionID.String(), s.podName)
 
 	// Restarting a transition
 	if tr.Status != model.TransitionStatusNew {
-		logger.Log.Infof("Restarting Transition %s (%s)",
-			tr.TransitionID.String(), GLOB.PodName)
+		s.logger.Infof("Restarting Transition %s (%s)",
+			tr.TransitionID.String(), s.podName)
 		if tr.Status == model.TransitionStatusCompleted ||
 			tr.Status == model.TransitionStatusAborted {
 			// Shouldn't pick up completed Transitions anyway
 			return
 		}
 	} else {
-		logger.Log.Infof("Starting Transition %s (%s)",
-			tr.TransitionID.String(), GLOB.PodName)
+		s.logger.Infof("Starting Transition %s (%s)",
+			tr.TransitionID.String(), s.podName)
 	}
 
-	// Start the Keep Alive thread
-	cancelChan := make(chan bool)
-	go transitionKeepAlive(tr.TransitionID, cancelChan)
-	// TODO: Where to close channel?
+	// Start the Keep Alive thread. Base it on context.WithoutCancel(ctx) so
+	// the keep-alive never stops while doTransition is still executing; the
+	// deferred stopKeepAlive ends it as soon as doTransition returns.
+	keepAliveCtx, stopKeepAlive := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopKeepAlive()
+	keepAliveDone := make(chan struct{})
+	go func() {
+		defer close(keepAliveDone)
+		s.transitionKeepAlive(keepAliveCtx, tr.TransitionID)
+	}()
+	defer func() {
+		stopKeepAlive()
+		<-keepAliveDone
+	}()
 
 	if tr.Operation == model.Operation_SoftOff {
 		isSoft = true
@@ -308,24 +494,24 @@ func doTransition(transitionID uuid.UUID) {
 
 	// Vet and turn the list of requested xnames into a map. This also
 	// checks for previously created tasks for restarted transitions.
-	xnameMap, xnames := setupTransitionTasks(tr)
+	xnameMap, xnames := s.setupTransitionTasks(tr)
 
 	if len(xnames) == 0 {
 		// All xnames were invalid
 		err = errors.New("No components to operate on")
-		logrus.WithFields(logrus.Fields{"ERROR": err}).Error("No components to operate on")
-		compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("No components to operate on")
+		s.compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
 		return
 	}
 
 	// Store the transition with its initial set of tasks. May have more added later.
 	tr.Status = model.TransitionStatusInProgress
-	abortSignaled, err := storeTransition(*tr)
+	abortSignaled, err := s.storeTransition(*tr)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
 	}
 	if abortSignaled {
-		doAbort(*tr, xnameMap)
+		s.doAbort(*tr, xnameMap)
 		return
 	}
 
@@ -336,21 +522,20 @@ func doTransition(transitionID uuid.UUID) {
 
 	// Expand the list of xnames to include power controlled subcomponents. This way we
 	// already have the information for additional components we might need to add.
-	pStates, missingXnames, err := getPowerStateHierarchy(xnames)
+	pStates, missingXnames, err := s.getPowerStateHierarchy(xnames)
 	if err != nil {
 		// This failed to an ETCD error. Likely because we couldn't reach it
 		// which means we really don't have a way to inform anyone about this
 		// failed job because we'd need to do a STORE to mark the job as failed.
 		// TODO: Maybe retry indefinitely? For now exit. Another instance
 		//       (possibly us) will restart this transition later.
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Cannot retrieve Power States, cannot continue")
-		cancelChan <- true
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Cannot retrieve Power States, cannot continue")
 		return
 	}
 
 	// Finish out tasks for components that were not found or we cannot power control.
 	if len(missingXnames) > 0 {
-		logrus.WithFields(logrus.Fields{"ERROR": err, "xnames": missingXnames}).Error("Missing xnames detected")
+		s.logger.WithFields(logrus.Fields{"ERROR": err, "xnames": missingXnames}).Error("Missing xnames detected")
 		for _, xname := range missingXnames {
 			comp, ok := xnameMap[xname]
 			if !ok {
@@ -376,17 +561,17 @@ func doTransition(transitionID uuid.UUID) {
 				comp.Task.Error = "Missing xname"
 			}
 			comp.Task.StatusDesc = "Failed to achieve transition"
-			err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+			err = s.dsp.StoreTransitionTask(*comp.Task)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 			}
 		}
 	}
 	if len(pStates) == 0 {
 		// No xnames found
 		err = errors.New("No xnames to operate on")
-		logrus.WithFields(logrus.Fields{"ERROR": err}).Error("No xnames to operate on")
-		compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("No xnames to operate on")
+		s.compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
 		return
 	}
 
@@ -398,9 +583,9 @@ func doTransition(transitionID uuid.UUID) {
 	// o Get the component state and ComponentEndpoint data from HSM.
 	///////////////////////////////////////////////////////////////////////////
 
-	hsmData, err := GLOB.HSM.FillHSMData(xnameHierarchy)
+	hsmData, err := s.hsm.FillHSMData(xnameHierarchy)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving HSM data")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving HSM data")
 		// Failed to get data from HSM. Fail everything.
 		for _, xname := range xnames {
 			comp, ok := xnameMap[xname]
@@ -416,9 +601,9 @@ func doTransition(transitionID uuid.UUID) {
 			comp.Task.Status = model.TransitionTaskStatusFailed
 			comp.Task.Error = "Error retrieving HSM data"
 			comp.Task.StatusDesc = "Failed to achieve transition"
-			err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+			err = s.dsp.StoreTransitionTask(*comp.Task)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 			}
 		}
 	} else {
@@ -442,9 +627,9 @@ func doTransition(transitionID uuid.UUID) {
 					comp.Task.Status = model.TransitionTaskStatusFailed
 					comp.Task.Error = "Xname not found in HSM"
 					comp.Task.StatusDesc = "Failed to achieve transition"
-					err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+					err = s.dsp.StoreTransitionTask(*comp.Task)
 					if err != nil {
-						logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+						s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 					}
 				}
 			}
@@ -454,9 +639,9 @@ func doTransition(transitionID uuid.UUID) {
 	///////////////////////////////////////////////////////////////////////////
 	// o Get the power maps data from HSM.
 	///////////////////////////////////////////////////////////////////////////
-	err = GLOB.HSM.FillPowerMapData(hsmData)
+	err = s.hsm.FillPowerMapData(hsmData)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving HSM power maps data")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving HSM power maps data")
 		// Failed to get data from HSM. Fail everything.
 		for _, xname := range xnames {
 			comp, ok := xnameMap[xname]
@@ -472,9 +657,9 @@ func doTransition(transitionID uuid.UUID) {
 			comp.Task.Status = model.TransitionTaskStatusFailed
 			comp.Task.Error = "Error retrieving HSM data"
 			comp.Task.StatusDesc = "Failed to achieve transition"
-			err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+			err = s.dsp.StoreTransitionTask(*comp.Task)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 			}
 		}
 	}
@@ -507,7 +692,7 @@ func doTransition(transitionID uuid.UUID) {
 		comp.PState = &ps
 		comp.HSMData = hData
 		comp.Actions = actions
-		comp.PowerSupplies = getPowerSupplies(hData)
+		comp.PowerSupplies = s.getPowerSupplies(hData)
 
 		// Add any Rosettas if we're powering off RouterModules
 		if (xnametypes.GetHMSType(xname) == xnametypes.RouterModule) &&
@@ -524,9 +709,9 @@ func doTransition(transitionID uuid.UUID) {
 				task.Xname = switchXname
 				task.StatusDesc = "Gathering data"
 				tr.TaskIDs = append(tr.TaskIDs, task.TaskID)
-				err = GLOB.DSP.StoreTransitionTask(task)
+				err = s.dsp.StoreTransitionTask(task)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 				}
 				switchActions := make(map[string]string)
 				for _, action := range switchHData.AllowableActions {
@@ -537,23 +722,23 @@ func doTransition(transitionID uuid.UUID) {
 					PState:        &switchPs,
 					HSMData:       switchHData,
 					Actions:       switchActions,
-					PowerSupplies: getPowerSupplies(switchHData),
+					PowerSupplies: s.getPowerSupplies(switchHData),
 				}
 			}
 		}
 	}
 
-	abortSignaled, err = storeTransition(*tr)
+	abortSignaled, err = s.storeTransition(*tr)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
 	}
 	if abortSignaled {
-		doAbort(*tr, xnameMap)
+		s.doAbort(*tr, xnameMap)
 		return
 	}
 
 	// Sort components into groups so they can follow a proper power sequence
-	seqMap, reservationData := sequenceComponents(tr.Operation, xnameMap)
+	seqMap, reservationData := s.sequenceComponents(tr.Operation, xnameMap)
 
 	///////////////////////////////////////////////////////////////////////////
 	// o Reserve components. This will make sure we aren't already operating on
@@ -567,9 +752,9 @@ func doTransition(transitionID uuid.UUID) {
 
 	// ReserveComponents() will validate any deputy keys and reserve any
 	// components with an invalid deputy key or without a deputy key.
-	resData, err := GLOB.HSM.ReserveComponents(reservationData)
+	resData, err := s.hsm.ReserveComponents(reservationData)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error acquiring reservations")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error acquiring reservations")
 		// An error occurred while reserving components. This does not include partial failure. Fail everything.
 		for _, comp := range xnameMap {
 			if comp.Task.Status != model.TransitionTaskStatusNew &&
@@ -579,12 +764,12 @@ func doTransition(transitionID uuid.UUID) {
 			comp.Task.Status = model.TransitionTaskStatusFailed
 			comp.Task.Error = err.Error()
 			comp.Task.StatusDesc = "Error acquiring reservations"
-			err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+			err = s.dsp.StoreTransitionTask(*comp.Task)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 			}
 		}
-		compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
+		s.compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
 		return
 	} else {
 		// Check to see if we got everything back. ReserveComponents returns
@@ -639,30 +824,30 @@ func doTransition(transitionID uuid.UUID) {
 						powerAction = "on"
 					}
 				}
-				failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
-				err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+				s.failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+				err = s.dsp.StoreTransitionTask(*comp.Task)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 				}
 			} else {
 				// Store the keys in the task
 				comp := xnameMap[res.XName]
 				comp.Task.ReservationKey = reservation.ReservationKey
 				comp.Task.DeputyKey = reservation.DeputyKey
-				err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+				err = s.dsp.StoreTransitionTask(*comp.Task)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 				}
 			}
 		}
-		defer GLOB.HSM.ReleaseComponents(reservationData)
+		defer s.hsm.ReleaseComponents(reservationData)
 	}
 
 	///////////////////////////////////////////////////////////////////////////
 	// o seqMap[Action][Comptype] has by now been sorted to include what action(s)
 	//   each component needs to have applied.
 	//
-	// o Power sequencing is controlled by the PowerSequenceFull array that defines
+	// o Power sequencing is controlled by the powerSequenceFull array that defines
 	//   an order of Actions to perform on a set of component types. The order is:
 	//   1) GracefulShutdown/Off on Nodes
 	//   2) ForceOff on Nodes
@@ -682,7 +867,7 @@ func doTransition(transitionID uuid.UUID) {
 	///////////////////////////////////////////////////////////////////////////
 
 	waitForBMCPower := false
-	for _, elm := range PowerSequenceFull {
+	for _, elm := range powerSequenceFull {
 		var compList []*TransitionComponent
 		powerAction := elm.Action
 		powerActionOp := getOpForPowerAction(powerAction)
@@ -699,24 +884,32 @@ func doTransition(transitionID uuid.UUID) {
 			continue
 		}
 
+		if ctx.Err() != nil {
+			s.logger.Infof("Transition %s paused due to service shutdown (%s)", tr.TransitionID.String(), s.podName)
+			return
+		}
+
 		// The previous power operation resulted in supplied power
 		// to child BMCs. Give the BMCs time to power on.
 		if waitForBMCPower {
-			waitForBMC(compList)
+			if !s.waitForBMC(ctx, compList) {
+				s.logger.Infof("Transition %s paused while waiting for BMC due to service shutdown (%s)", tr.TransitionID.String(), s.podName)
+				return
+			}
 			waitForBMCPower = false
 		}
 
-		abort, _ := checkAbort(*tr)
+		abort, _ := s.checkAbort(*tr)
 		if abort {
-			doAbort(*tr, xnameMap)
+			s.doAbort(*tr, xnameMap)
 			return
 		}
 
 		// Check reservations are good
-		err := GLOB.HSM.CheckDeputyKeys(reservationData)
+		err := s.hsm.CheckDeputyKeys(reservationData)
 		if err != nil {
 			// TODO: Couldn't reach HSM. Retry?
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Couldn't check reservations")
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Couldn't check reservations")
 		}
 		for _, res := range reservationData {
 			// Check res.Error for errors and fail components that don't have valid reservations.
@@ -731,10 +924,10 @@ func doTransition(transitionID uuid.UUID) {
 					comp.Task.Error = "Reservation expired"
 					comp.Task.StatusDesc = "Failed to achieve transition"
 					depErrMsg := fmt.Sprintf("Reservation expired for dependency, %s.", comp.Task.Xname)
-					failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
-					err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+					s.failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+					err = s.dsp.StoreTransitionTask(*comp.Task)
 					if err != nil {
-						logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+						s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 					}
 				}
 			}
@@ -749,7 +942,7 @@ func doTransition(transitionID uuid.UUID) {
 
 		// Create TRS task list
 		trsTaskMap := make(map[uuid.UUID]*TransitionComponent)
-		trsTaskList := GLOB.RFTloc.CreateTaskList(GLOB.BaseTRSTask, len(compList))
+		trsTaskList := s.rfTloc.CreateTaskList(&s.baseTRSTask, len(compList))
 		trsTaskIdx := 0
 		for _, comp := range compList {
 			if comp.Task.Status == model.TransitionTaskStatusFailed {
@@ -769,10 +962,10 @@ func doTransition(transitionID uuid.UUID) {
 				comp.Task.StatusDesc = "Failed to construct payload"
 				comp.Task.Error = err.Error()
 				depErrMsg := fmt.Sprintf("Failed to apply transition, %s, to dependency, %s.", powerAction, comp.Task.Xname)
-				failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
-				err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+				s.failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+				err = s.dsp.StoreTransitionTask(*comp.Task)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 				}
 				continue
 			}
@@ -789,21 +982,21 @@ func doTransition(transitionID uuid.UUID) {
 			}
 			trsTaskList[trsTaskIdx].Request, _ = http.NewRequest(method, "https://"+comp.HSMData.RfFQDN+comp.HSMData.PowerActionURI, bytes.NewBuffer([]byte(payload)))
 			trsTaskList[trsTaskIdx].Request.Header.Set("Content-Type", "application/json")
-			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", GLOB.BaseTRSTask.ServiceName)
+			trsTaskList[trsTaskIdx].Request.Header.Add("HMS-Service", s.baseTRSTask.ServiceName)
 			// Vault enabled?
-			if GLOB.VaultEnabled {
-				user, pw, err := GLOB.CS.GetControllerCredentials(comp.PState.XName)
+			if s.vaultEnabled {
+				user, pw, err := s.cs.GetControllerCredentials(comp.PState.XName)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Unable to get credentials for " + comp.PState.XName)
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Unable to get credentials for " + comp.PState.XName)
 				} // Retry credentials? Fail operation here? For now, just let it fail with empty credentials
 				if !(user == "" && pw == "") {
 					trsTaskList[trsTaskIdx].Request.SetBasicAuth(user, pw)
 				}
 			}
 			trsTaskIdx++
-			err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+			err = s.dsp.StoreTransitionTask(*comp.Task)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 			}
 		}
 		// Shrink the taskList to size incase we were left with empty ones
@@ -811,14 +1004,14 @@ func doTransition(transitionID uuid.UUID) {
 
 		// Launch the TRS tasks and wait to hear back
 		if len(trsTaskList) > 0 {
-			logger.Log.Infof("%s: Initiating %d/%d transition requests to "+
+			s.logger.Infof("%s: Initiating %d/%d transition requests to "+
 				"BMCs (timeout %v) (%s)", fname, trsTaskIdx,
-				len(compList), GLOB.BaseTRSTask.Timeout,
-				GLOB.PodName)
+				len(compList), s.baseTRSTask.Timeout,
+				s.podName)
 
-			rchan, err := GLOB.RFTloc.Launch(trsTaskList)
+			rchan, err := s.rfTloc.Launch(trsTaskList)
 			if err != nil {
-				logrus.Error(err)
+				s.logger.Error(err)
 			}
 			for range trsTaskList {
 				var taskErr error
@@ -858,10 +1051,10 @@ func doTransition(transitionID uuid.UUID) {
 					comp.Task.Status = model.TransitionTaskStatusFailed
 					comp.Task.Error = taskErr.Error()
 					comp.Task.StatusDesc = "Failed to apply transition, " + powerAction
-					logger.Log.WithFields(logrus.Fields{"ERROR": taskErr, "URI": tdone.Request.URL.String()}).Error("Redfish request failed")
+					s.logger.WithFields(logrus.Fields{"ERROR": taskErr, "URI": tdone.Request.URL.String()}).Error("Redfish request failed")
 					delete(trsTaskMap, tdone.GetID())
 					depErrMsg := fmt.Sprintf("Failed to apply transition, %s, to dependency, %s.", powerAction, comp.Task.Xname)
-					failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+					s.failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
 				} else if noWait {
 					comp.ActionCount--
 					if comp.ActionCount == 0 {
@@ -878,18 +1071,18 @@ func doTransition(transitionID uuid.UUID) {
 					comp.Task.StatusDesc = "Confirming successful transition, " + powerAction
 					comp.Task.State = model.TaskState_Waiting
 				}
-				err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+				err = s.dsp.StoreTransitionTask(*comp.Task)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 				}
 			}
-			GLOB.RFTloc.Close(trsTaskList)
+			s.rfTloc.Close(trsTaskList)
 			close(rchan)
-			logger.Log.Infof("%s: Done processing BMC responses (%s)",
-				fname, GLOB.PodName)
+			s.logger.Infof("%s: Done processing BMC responses (%s)",
+				fname, s.podName)
 		} else {
 			// Free up this memory
-			GLOB.RFTloc.Close(trsTaskList)
+			s.rfTloc.Close(trsTaskList)
 		}
 
 		// TRS section for getting power state for confirmation.
@@ -910,17 +1103,25 @@ func doTransition(transitionID uuid.UUID) {
 				endState = "on"
 			}
 			for {
-				abort, _ := checkAbort(*tr)
+				if ctx.Err() != nil {
+					s.logger.Infof("Transition %s paused during confirmation due to service shutdown (%s)", tr.TransitionID.String(), s.podName)
+					return
+				}
+
+				abort, _ := s.checkAbort(*tr)
 				if abort {
-					doAbort(*tr, xnameMap)
+					s.doAbort(*tr, xnameMap)
 					return
 				}
 
 				// The update interval for power status in ETCD is 30 seconds but we could get an update sooner.
-				time.Sleep(15 * time.Second)
+				if !sleepContext(ctx, 15*time.Second) {
+					s.logger.Infof("Transition %s paused during confirmation due to service shutdown (%s)", tr.TransitionID.String(), s.podName)
+					return
+				}
 				for trsTaskID, comp := range trsTaskMap {
 					// Get the state from ETCD
-					pState, err := GLOB.DSP.GetPowerStatus(comp.Task.Xname)
+					pState, err := s.dsp.GetPowerStatus(comp.Task.Xname)
 					if err != nil || pState == nil {
 						comp.Task.Status = model.TransitionTaskStatusFailed
 						comp.Task.Error = "Power status does not exist"
@@ -928,14 +1129,14 @@ func doTransition(transitionID uuid.UUID) {
 						if err != nil {
 							comp.Task.Error = err.Error()
 							// Database error
-							logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error getting power status from database")
+							s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error getting power status from database")
 						}
 						delete(trsTaskMap, trsTaskID)
 						depErrMsg := fmt.Sprintf("Failed to confirm transition, %s, to dependency, %s.", powerAction, comp.Task.Xname)
-						failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
-						err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+						s.failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+						err = s.dsp.StoreTransitionTask(*comp.Task)
 						if err != nil {
-							logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+							s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 						}
 					} else if strings.ToLower(pState.PowerState) == endState {
 						comp.ActionCount--
@@ -947,9 +1148,9 @@ func doTransition(transitionID uuid.UUID) {
 							comp.Task.StatusDesc = "Transition confirmed, " + powerAction + ". Waiting for next transition"
 						}
 						delete(trsTaskMap, trsTaskID)
-						err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+						err = s.dsp.StoreTransitionTask(*comp.Task)
 						if err != nil {
-							logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+							s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 						}
 					}
 				}
@@ -972,10 +1173,10 @@ func doTransition(transitionID uuid.UUID) {
 							comp.Task.Error = fmt.Sprintf("Timeout waiting for transition, %s.", powerAction)
 							comp.Task.StatusDesc = "Failed to achieve transition"
 							depErrMsg := fmt.Sprintf("Timeout waiting for transition, %s, on dependency, %s.", powerAction, comp.Task.Xname)
-							failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
-							err = GLOB.DSP.StoreTransitionTask(*comp.Task)
+							s.failDependentComps(xnameMap, powerAction, comp.Task.Xname, depErrMsg)
+							err = s.dsp.StoreTransitionTask(*comp.Task)
 							if err != nil {
-								logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+								s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 							}
 						}
 					}
@@ -1007,7 +1208,7 @@ func doTransition(transitionID uuid.UUID) {
 	// o When Launch() completes, release any reservations PCS obtained for targets.
 	///////////////////////////////////////////////////////////////////////////
 
-	// GLOB.HSM.ReleaseComponents(reservationData) <- defered above
+	// s.hsm.ReleaseComponents(reservationData) <- defered above
 
 	///////////////////////////////////////////////////////////////////////////
 	// o Once the service inst is done executing its task, "close out" the ETCD task
@@ -1015,7 +1216,7 @@ func doTransition(transitionID uuid.UUID) {
 	///////////////////////////////////////////////////////////////////////////
 
 	// Task Complete
-	compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
+	s.compressAndCompleteTransition(*tr, model.TransitionStatusCompleted)
 	return
 }
 
@@ -1024,21 +1225,21 @@ func doTransition(transitionID uuid.UUID) {
 // a few times upon failure so it may eventually happen.
 //
 // Returns true if an abort was signaled.
-func storeTransition(tr model.Transition) (bool, error) {
+func (s *TransitionService) storeTransition(tr model.Transition) (bool, error) {
 	abort := false
 	for retry := 0; retry < 3; retry++ {
 		// Get the transition
-		_, trOld, err := GLOB.DSP.GetTransition(tr.TransitionID)
+		_, trOld, err := s.dsp.GetTransition(tr.TransitionID)
 		if err != nil {
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error getting transition")
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error getting transition")
 			return abort, err
 		}
 		tr.LastActiveTime = time.Now()
 		if trOld == nil {
 			// No existing transition, do a normal store.
-			err = GLOB.DSP.StoreTransition(tr)
+			err = s.dsp.StoreTransition(tr)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
 			}
 			return abort, err
 		}
@@ -1047,25 +1248,25 @@ func storeTransition(tr model.Transition) (bool, error) {
 			abort = true
 		}
 		// Use test and set to prevent overwriting another thread's store operation.
-		ok, err := GLOB.DSP.TASTransition(tr, *trOld)
+		ok, err := s.dsp.TASTransition(tr, *trOld)
 		if err != nil {
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
 		}
 		if ok {
 			return abort, nil
 		}
 	}
 	err := errors.New("Retries expired storing transition")
-	logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
+	s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
 	return abort, err
 }
 
 // Checks the channel for abort signals and returns true if atleast 1 was found.
 // Empties the channel if more than one was found.
-func checkAbort(tr model.Transition) (bool, error) {
-	transition, _, err := GLOB.DSP.GetTransition(tr.TransitionID)
+func (s *TransitionService) checkAbort(tr model.Transition) (bool, error) {
+	transition, _, err := s.dsp.GetTransition(tr.TransitionID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error getting transition")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error getting transition")
 		return false, err
 	}
 	if transition == nil {
@@ -1079,59 +1280,65 @@ func checkAbort(tr model.Transition) (bool, error) {
 }
 
 // Fail any tasks that have not finished and mark the transition as "Aborted".
-func doAbort(tr model.Transition, xnameMap map[string]*TransitionComponent) {
+func (s *TransitionService) doAbort(tr model.Transition, xnameMap map[string]*TransitionComponent) {
 	for _, comp := range xnameMap {
 		if comp.Task.Status == model.TransitionTaskStatusNew ||
 			comp.Task.Status == model.TransitionTaskStatusInProgress {
 			comp.Task.Status = model.TransitionTaskStatusFailed
 			comp.Task.Error = "Transition aborted"
 			comp.Task.StatusDesc = "Aborted. Last status - " + comp.Task.StatusDesc
-			err := GLOB.DSP.StoreTransitionTask(*comp.Task)
+			err := s.dsp.StoreTransitionTask(*comp.Task)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 			}
 		}
 	}
-	compressAndCompleteTransition(tr, model.TransitionStatusAborted)
+	s.compressAndCompleteTransition(tr, model.TransitionStatusAborted)
 }
 
 // Periodically updates the LastActiveTime field of the given transition. Will kill itself
-// if the transition moves to the Completed or Aborted state or gets deleted.
-func transitionKeepAlive(transitionID uuid.UUID, cancelChan chan bool) {
-	logger.Log.Infof("Starting keep alive for Transition, %s.", transitionID.String())
+// if the transition moves to the Completed or Aborted state or gets deleted, or if ctx is cancelled.
+func (s *TransitionService) transitionKeepAlive(ctx context.Context, transitionID uuid.UUID) {
+	s.logger.Infof("Starting keep alive for Transition, %s.", transitionID.String())
 	keepAlive := time.NewTicker(time.Duration(model.TransitionKeepAliveInterval) * time.Second)
 	defer keepAlive.Stop()
 	for {
 		select {
-		case <-cancelChan:
-			logger.Log.Infof("Keep alive for Transition, %s, has been cancelled.", transitionID.String())
+		case <-ctx.Done():
+			s.logger.Infof("Keep alive for Transition, %s, has been cancelled.", transitionID.String())
 			return
 		case <-keepAlive.C:
-			for {
+			for ctx.Err() == nil {
 				// Get the transition
-				transition, transitionOld, err := GLOB.DSP.GetTransition(transitionID)
+				transition, transitionOld, err := s.dsp.GetTransition(transitionID)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving Transition, %s, retrying...", transitionID.String())
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving Transition, %s, retrying...", transitionID.String())
+					if !sleepContext(ctx, time.Second) {
+						return
+					}
 					continue
 				}
 				if transition == nil {
 					err := errors.New("TransitionID does not exist")
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Transition, %s, does not exist, stopping keep alive thread", transitionID.String())
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Transition, %s, does not exist, stopping keep alive thread", transitionID.String())
 					return
 				}
 
 				// End states
 				if transition.Status == model.TransitionStatusAborted ||
 					transition.Status == model.TransitionStatusCompleted {
-					logger.Log.Infof("Transition %s is finished. Stopping keep alive thread", transitionID.String())
+					s.logger.Infof("Transition %s is finished. Stopping keep alive thread", transitionID.String())
 					return
 				}
 				// Only change the LastActiveTime
 				transition.LastActiveTime = time.Now()
 				// Use test and set to prevent overwriting another thread's store operation.
-				ok, err := GLOB.DSP.TASTransition(*transition, *transitionOld)
+				ok, err := s.dsp.TASTransition(*transition, *transitionOld)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error storing Transition, %s, retrying...", transitionID.String())
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error storing Transition, %s, retrying...", transitionID.String())
+					if !sleepContext(ctx, time.Second) {
+						return
+					}
 					continue
 				}
 				if ok {
@@ -1144,7 +1351,7 @@ func transitionKeepAlive(transitionID uuid.UUID, cancelChan chan bool) {
 
 // Go to our internal power status mapping to retrieve a component hierarchy and power states.
 // This will be faster than going to HSM and will include a recently collected set of hardware power states.
-func getPowerStateHierarchy(xnames []string) (map[string]model.PowerStatusComponent, []string, error) {
+func (s *TransitionService) getPowerStateHierarchy(xnames []string) (map[string]model.PowerStatusComponent, []string, error) {
 	var badList []string
 	xnameMap := make(map[string]model.PowerStatusComponent)
 	for _, xname := range xnames {
@@ -1169,7 +1376,7 @@ func getPowerStateHierarchy(xnames []string) (map[string]model.PowerStatusCompon
 			case xnametypes.CDUMgmtSwitch:
 				fallthrough
 			case xnametypes.CabinetPDUPowerConnector:
-				pState, err := GLOB.DSP.GetPowerStatus(xname)
+				pState, err := s.dsp.GetPowerStatus(xname)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1180,7 +1387,7 @@ func getPowerStateHierarchy(xnames []string) (map[string]model.PowerStatusCompon
 				xnameMap[xname] = *pState
 			case xnametypes.RouterModule:
 				found := false
-				pStates, err := GLOB.DSP.GetPowerStatusHierarchy(xname)
+				pStates, err := s.dsp.GetPowerStatusHierarchy(xname)
 				if err != nil {
 					// Database error. Bail
 					return nil, nil, err
@@ -1214,14 +1421,14 @@ func getPowerStateHierarchy(xnames []string) (map[string]model.PowerStatusCompon
 // Create an initial set of transition tasks from the transition parameters.
 // This checks for previously existing tasks for the transition and adds them
 // too.
-func setupTransitionTasks(tr *model.Transition) (map[string]*TransitionComponent, []string) {
+func (s *TransitionService) setupTransitionTasks(tr *model.Transition) (map[string]*TransitionComponent, []string) {
 	var xnames []string
 	xnameMap := make(map[string]*TransitionComponent)
 
 	// Get any tasks that may have previously been created for our operation.
-	tasks, err := GLOB.DSP.GetAllTasksForTransition(tr.TransitionID)
+	tasks, err := s.dsp.GetAllTasksForTransition(tr.TransitionID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving tasks for transition, " + tr.TransitionID.String())
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error retrieving tasks for transition, " + tr.TransitionID.String())
 	}
 	// Rebuild our xnameMap based on the previous tasks
 	for i, task := range tasks {
@@ -1293,9 +1500,9 @@ func setupTransitionTasks(tr *model.Transition) (map[string]*TransitionComponent
 			task.StatusDesc = "Failed to achieve transition"
 		}
 		tr.TaskIDs = append(tr.TaskIDs, task.TaskID)
-		err = GLOB.DSP.StoreTransitionTask(task)
+		err = s.dsp.StoreTransitionTask(task)
 		if err != nil {
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 		}
 		xnameMap[loc.Xname] = &TransitionComponent{Task: &task}
 		if task.Status == model.TransitionTaskStatusNew {
@@ -1306,7 +1513,7 @@ func setupTransitionTasks(tr *model.Transition) (map[string]*TransitionComponent
 }
 
 // Sorts components into groups by power action then comptype so they can follow a proper power sequence.
-func sequenceComponents(operation model.Operation, xnameMap map[string]*TransitionComponent) (map[string]map[xnametypes.HMSType][]*TransitionComponent, []hsm.ReservationData) {
+func (s *TransitionService) sequenceComponents(operation model.Operation, xnameMap map[string]*TransitionComponent) (map[string]map[xnametypes.HMSType][]*TransitionComponent, []hsm.ReservationData) {
 	var resData []hsm.ReservationData
 	seqMap := map[string]map[xnametypes.HMSType][]*TransitionComponent{
 		"on":               make(map[xnametypes.HMSType][]*TransitionComponent),
@@ -1345,9 +1552,9 @@ func sequenceComponents(operation model.Operation, xnameMap map[string]*Transiti
 			comp.Task.Status = model.TransitionTaskStatusUnsupported
 			comp.Task.StatusDesc = fmt.Sprintf("Component does not support the specified transition operation, %s", operation.String())
 			comp.Task.Error = "Unsupported for transition operation"
-			err := GLOB.DSP.StoreTransitionTask(*comp.Task)
+			err := s.dsp.StoreTransitionTask(*comp.Task)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 			}
 			continue
 		}
@@ -1549,9 +1756,9 @@ func sequenceComponents(operation model.Operation, xnameMap map[string]*Transiti
 			}
 			resData = append(resData, res)
 		}
-		err := GLOB.DSP.StoreTransitionTask(*comp.Task)
+		err := s.dsp.StoreTransitionTask(*comp.Task)
 		if err != nil {
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 		}
 	}
 	return seqMap, resData
@@ -1632,7 +1839,7 @@ func getOpForPowerAction(powerAction string) model.Operation {
 // still on and no child component will power on if the parent failed to power on.
 // Setting tasks in xnameMap to failed affects the instances in the sequence map.
 // The newly failed parent components will get skipped when it is their turn.
-func failDependentComps(xnameMap map[string]*TransitionComponent, powerAction string, xname string, errMsg string) {
+func (s *TransitionService) failDependentComps(xnameMap map[string]*TransitionComponent, powerAction string, xname string, errMsg string) {
 	var parents []string
 	if powerAction == "gracefulshutdown" && xnametypes.GetHMSType(xname) == xnametypes.Node {
 		parent := xnametypes.GetHMSCompParent(xname) // NodeBMC
@@ -1669,9 +1876,9 @@ func failDependentComps(xnameMap map[string]*TransitionComponent, powerAction st
 				pComp.Task.Status = model.TransitionTaskStatusFailed
 				pComp.Task.Error = errMsg
 				pComp.Task.StatusDesc = errMsg
-				err := GLOB.DSP.StoreTransitionTask(*pComp.Task)
+				err := s.dsp.StoreTransitionTask(*pComp.Task)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 				}
 			}
 		}
@@ -1685,11 +1892,11 @@ func failDependentComps(xnameMap map[string]*TransitionComponent, powerAction st
 // - Restarts incomplete transitions (new/in-progress) that have been abandoned (LastActiveTime > 3*TransitionKeepAliveInterval).
 //
 // - Aborts incomplete transitions (new/in-progress) that have expired (AutomaticExpirationTime).
-func transitionsReaper() {
+func (s *TransitionService) Reap() {
 	// Get all transitions
-	transitions, err := GLOB.DSP.GetAllTransitions()
+	transitions, err := s.dsp.GetAllTransitions()
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error retreiving transitions")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error retreiving transitions")
 		return
 	}
 	if len(transitions) == 0 {
@@ -1704,7 +1911,7 @@ func transitionsReaper() {
 		if expired {
 			if transition.Status == model.TransitionStatusAborted ||
 				transition.Status == model.TransitionStatusCompleted {
-				deleteTransition(transition.TransitionID)
+				s.deleteTransition(transition.TransitionID)
 			} else {
 				transitionOld := transition
 				transition.Status = model.TransitionStatusAbortSignaled
@@ -1713,14 +1920,14 @@ func transitionsReaper() {
 				}
 				// No need to check if the TAS succeeded because, if it didn't,
 				// it means someone else took care of it.
-				ok, err := GLOB.DSP.TASTransition(transition, transitionOld)
+				ok, err := s.dsp.TASTransition(transition, transitionOld)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error aborting transition, %s.", transition.TransitionID.String())
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error aborting transition, %s.", transition.TransitionID.String())
 					continue
 				}
 				// Pick it up to process the abort if it has been abandoned.
 				if ok && abandoned {
-					go doTransition(transition.TransitionID)
+					s.launchTransition(transition.TransitionID)
 				}
 			}
 		} else if abandoned &&
@@ -1732,14 +1939,14 @@ func transitionsReaper() {
 			// so other instances know we got it first.
 			transitionOld := transition
 			transition.LastActiveTime = time.Now()
-			ok, err := GLOB.DSP.TASTransition(transition, transitionOld)
+			ok, err := s.dsp.TASTransition(transition, transitionOld)
 			if err != nil {
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error storing transition, %s.", transition.TransitionID.String())
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error storing transition, %s.", transition.TransitionID.String())
 				continue
 			}
 			// ok == true mean we got it first. Start the processing thread.
 			if ok {
-				go doTransition(transition.TransitionID)
+				s.launchTransition(transition.TransitionID)
 			}
 		} else if transition.Status == model.TransitionStatusAborted ||
 			transition.Status == model.TransitionStatusCompleted {
@@ -1748,18 +1955,18 @@ func transitionsReaper() {
 			// upon completion (probably because it was stored by an older version
 			// of PCS).
 			if !transition.IsCompressed {
-				compressAndCompleteTransition(transition, transition.Status)
+				s.compressAndCompleteTransition(transition, transition.Status)
 			}
 		}
 	}
 
-	if GLOB.MaxNumCompleted <= 0 {
+	if s.maxNumCompleted <= 0 {
 		// No limit
 		return
 	}
 
 	// Additionally, delete records if we've exceeded our maximum.
-	numDelete := numComplete - GLOB.MaxNumCompleted
+	numDelete := numComplete - s.maxNumCompleted
 	if numDelete > 0 {
 		// Find the oldest 'numDelete' records and delete them.
 		tToDelete := make([]*model.Transition, numDelete)
@@ -1789,53 +1996,56 @@ func transitionsReaper() {
 			}
 		}
 		for _, transition := range tToDelete {
-			deleteTransition(transition.TransitionID)
+			s.deleteTransition(transition.TransitionID)
 		}
 	}
 }
 
 // Deletes the transition and any associated tasks.
-func deleteTransition(transitionID uuid.UUID) error {
+func (s *TransitionService) deleteTransition(transitionID uuid.UUID) error {
 	// Get the tasks for the transition
-	tasks, err := GLOB.DSP.GetAllTasksForTransition(transitionID)
+	tasks, err := s.dsp.GetAllTasksForTransition(transitionID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving tasks for transition, %s.", transitionID.String())
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving tasks for transition, %s.", transitionID.String())
 		return err
 	}
 	for _, task := range tasks {
-		err = GLOB.DSP.DeleteTransitionTask(transitionID, task.TaskID)
+		err = s.dsp.DeleteTransitionTask(transitionID, task.TaskID)
 		if err != nil {
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting transition task, %s.", task.TaskID.String())
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting transition task, %s.", task.TaskID.String())
 			return err
 		}
 	}
-	err = GLOB.DSP.DeleteTransition(transitionID)
+	err = s.dsp.DeleteTransition(transitionID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting transition, %s.", transitionID.String())
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting transition, %s.", transitionID.String())
 		return err
 	}
 	return nil
 }
 
 // Wait for BMCs to become responsive. This waits for the component's
-// ManagementState to become available.
-func waitForBMC(compList []*TransitionComponent) {
+// ManagementState to become available. Returns false if ctx was cancelled.
+func (s *TransitionService) waitForBMC(ctx context.Context, compList []*TransitionComponent) bool {
 	// Wait a max of ~5mins. As of 01/12/2023 the wait time is ~3mins.
 	for retry := 0; retry < 20; retry++ {
+		if ctx.Err() != nil {
+			return false
+		}
 		isWaiting := false
 		for _, comp := range compList {
 			if retry == 0 {
 				comp.Task.StatusDesc = "Waiting for controller to be ready"
-				err := GLOB.DSP.StoreTransitionTask(*comp.Task)
+				err := s.dsp.StoreTransitionTask(*comp.Task)
 				if err != nil {
-					logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
+					s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition task")
 				}
 			}
 			// Get the state from ETCD
-			pState, err := GLOB.DSP.GetPowerStatus(comp.Task.Xname)
+			pState, err := s.dsp.GetPowerStatus(comp.Task.Xname)
 			if err != nil {
 				// If everything ends up being an error. We'll just stop waiting.
-				logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error getting power status from database for %s", comp.Task.Xname)
+				s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error getting power status from database for %s", comp.Task.Xname)
 			} else if pState != nil && strings.ToLower(pState.ManagementState) != model.ManagementStateFilter_available.String() {
 				isWaiting = true
 			}
@@ -1843,14 +2053,17 @@ func waitForBMC(compList []*TransitionComponent) {
 		if !isWaiting {
 			break
 		}
-		time.Sleep(15 * time.Second)
+		if !sleepContext(ctx, 15*time.Second) {
+			return false
+		}
 	}
+	return true
 }
 
-func getPowerSupplies(hData *hsm.HsmData) (powerSupplies []PowerSupply) {
+func (s *TransitionService) getPowerSupplies(hData *hsm.HsmData) (powerSupplies []PowerSupply) {
 	for _, pConnector := range hData.PoweredBy {
 		powerState := model.PowerStateFilter_Undefined
-		pState, err := GLOB.DSP.GetPowerStatus(pConnector)
+		pState, err := s.dsp.GetPowerStatus(pConnector)
 		if err == nil && pState != nil {
 			powerState, _ = model.ToPowerStateFilter(pState.PowerState)
 		}
@@ -1863,11 +2076,11 @@ func getPowerSupplies(hData *hsm.HsmData) (powerSupplies []PowerSupply) {
 	return
 }
 
-func compressAndCompleteTransition(transition model.Transition, status string) {
+func (s *TransitionService) compressAndCompleteTransition(transition model.Transition, status string) {
 	// Get the tasks for the transition
-	tasks, err := GLOB.DSP.GetAllTasksForTransition(transition.TransitionID)
+	tasks, err := s.dsp.GetAllTasksForTransition(transition.TransitionID)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving tasks for transition, %s.", transition.TransitionID.String())
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error retreiving tasks for transition, %s.", transition.TransitionID.String())
 		return
 	}
 	// Build the response struct
@@ -1876,16 +2089,16 @@ func compressAndCompleteTransition(transition model.Transition, status string) {
 	transition.Tasks = rsp.Tasks
 	transition.Status = status
 	transition.IsCompressed = true
-	err = GLOB.DSP.StoreTransition(transition)
+	err = s.dsp.StoreTransition(transition)
 	if err != nil {
-		logger.Log.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
+		s.logger.WithFields(logrus.Fields{"ERROR": err}).Error("Error storing transition")
 		// Don't delete the tasks if we were unsuccessful storing the transition.
 		return
 	}
 	for _, task := range tasks {
-		err = GLOB.DSP.DeleteTransitionTask(transition.TransitionID, task.TaskID)
+		err = s.dsp.DeleteTransitionTask(transition.TransitionID, task.TaskID)
 		if err != nil {
-			logger.Log.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting transition task, %s.", task.TaskID.String())
+			s.logger.WithFields(logrus.Fields{"ERROR": err}).Errorf("Error deleting transition task, %s.", task.TaskID.String())
 		}
 	}
 	return

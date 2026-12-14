@@ -29,10 +29,26 @@ import (
 	base "github.com/Cray-HPE/hms-base/v2"
 )
 
-func Index(w http.ResponseWriter, r *http.Request) {
+type IndexHandler struct{}
+
+func NewIndexHandler() *IndexHandler {
+	return &IndexHandler{}
+}
+
+func (h *IndexHandler) Routes() Routes {
+	return Routes{
+		{
+			Name:        "Index",
+			Method:      http.MethodGet,
+			Pattern:     "/",
+			HandlerFunc: h.Index,
+		},
+	}
+}
+
+func (h *IndexHandler) Index(w http.ResponseWriter, r *http.Request) {
 	// Drain and close request body to ensure connection reuse
 	base.DrainAndCloseRequestBody(r)
 
 	fmt.Fprintf(w, "hms-power-control")
-	w.WriteHeader(http.StatusOK)
 }

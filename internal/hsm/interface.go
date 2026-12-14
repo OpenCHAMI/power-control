@@ -22,14 +22,24 @@
 
 package hsm
 
-import base "github.com/Cray-HPE/hms-base/v2"
+import (
+	base "github.com/Cray-HPE/hms-base/v2"
+	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
+	reservation "github.com/openchami/smd/v2/pkg/service-reservations"
+	"github.com/sirupsen/logrus"
+)
 
 type HSMv2 struct {
-	HSMGlobals HSM_GLOBALS
+	svcName           string
+	logger            logrus.Ext1FieldLogger
+	reservation       *reservation.Production
+	lockEnabled       bool
+	smURL             string
+	svcHTTPClient     *hms_certs.HTTPClientPair
+	maxComponentQuery int
 }
 
 type HSMProvider interface {
-	Init(glb *HSM_GLOBALS) error
 	Ping() error
 	ReserveComponents(compList []ReservationData) ([]*ReservationData, error)
 	ReleaseComponents(compList []ReservationData) ([]*ReservationData, error)

@@ -25,6 +25,8 @@
 package domain
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,6 +38,7 @@ import (
 
 	base "github.com/Cray-HPE/hms-base/v2"
 	"github.com/Cray-HPE/hms-xname/xnametypes"
+	"github.com/hashicorp/go-retryablehttp"
 	rf "github.com/openchami/smd/v2/pkg/redfish"
 	"github.com/sirupsen/logrus"
 
@@ -79,98 +82,196 @@ const (
 	PSTATE_KEYRANGE_END   = "xz"
 )
 
-var hwStateMap = make(map[string]*componentPowerInfo)
+// JawsConfig holds configuration for JAWS PDU monitoring.
+type JawsConfig struct {
+	Enabled            bool
+	MonitorInterval    int
+	InsecureSkipVerify bool
+	CAURI              string
+}
 
-// Guards hwStateMap and the PSComp fields of its entries.  The map was
-// historically only touched by the monitorHW() goroutine, but the JAWS PDU
-// monitor (JawsMonitor) now updates power states from its own goroutine via
-// updateHWState().
-var hwStateMapLock sync.RWMutex
-var glogger *logrus.Logger
-var hsmHandle pcshsm.HSMProvider
-var kvStore storage.StorageProvider
-var ccStore credstore.CredStoreProvider
-var tloc taskrun.TrsAPI
-var pmSampleInterval time.Duration
-var pstateMonitorRunning bool
-var serviceRunning *bool
-var vaultEnabled = false
-var statusTimeout = 30 // context timeout for an entire task list status request
-var httpRetries = 3
-var maxIdleConns = 4000             // maximum number of idle connections in the TRS pool
-var maxIdleConnsPerHost = 4         // maximum number of idle connections per host in the TRS pool
-var isPowerStatusMaster atomic.Bool // written by monitorHW() and the keep-alive goroutine, read by JawsMonitor()
-var powerStatusMasterInterval = 15
+// PowerStatusConfig holds dependencies and tuning parameters for PowerStatusMonitor.
+type PowerStatusConfig struct {
+	Storage             storage.StorageProvider
+	HSM                 pcshsm.HSMProvider
+	Credentials         credstore.CredStoreProvider
+	TaskRunner          taskrun.TrsAPI
+	VaultEnabled        bool
+	PodName             string
+	Logger              logrus.Ext1FieldLogger
+	SampleInterval      time.Duration
+	StatusTimeout       int
+	HTTPRetries         int
+	MaxIdleConns        int
+	MaxIdleConnsPerHost int
+	MasterInterval      int
+	Jaws                JawsConfig
+}
+
+// PowerStatusMonitor owns hardware power status polling, the in-memory
+// component power state cache, master election state, and JAWS PDU polling.
+type PowerStatusMonitor struct {
+	hsmHandle           pcshsm.HSMProvider
+	kvStore             storage.StorageProvider
+	ccStore             credstore.CredStoreProvider
+	tloc                taskrun.TrsAPI
+	vaultEnabled        bool
+	podName             string
+	logger              logrus.Ext1FieldLogger
+	sampleIntervalNanos atomic.Int64
+	statusTimeout       int
+	httpRetries         int
+	maxIdleConns        int
+	maxIdleConnsPerHost int
+	masterInterval      int
+	jawsConfig          JawsConfig
+
+	// Guards hwStateMap and the PSComp fields of its entries. The map is
+	// accessed by monitorHW() and JAWS PDU polling via updateHWState().
+	hwStateMap          map[string]*componentPowerInfo
+	hwStateMapLock      sync.RWMutex
+	isPowerStatusMaster atomic.Bool // written by monitorHW() and keep-alive goroutine, read by runJawsMonitor()
+
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	stopped bool
+	wg      sync.WaitGroup
+
+	jawsTLSOnce    sync.Once
+	jawsTLSConfig  *tls.Config
+	jawsClientOnce sync.Once
+	jawsClient     *retryablehttp.Client
+}
 
 /////////////////////////////////////////////////////////////////////////////
-//                P U B L I C   F U N C T I O N S
+//                P U B L I C   M E T H O D S
 /////////////////////////////////////////////////////////////////////////////
 
-// Initialize and start power state monitoring.
-//
-// domGlb:            Domain global object (holds lots of handles)
-// loggerIn:          Logrus logger object.  Will create if nil.
-// sampleInterval:    Time between HW status sampling.
-// Return:            nil on success, else error message.
-func PowerStatusMonitorInit(domGlb *DOMAIN_GLOBALS,
-	loggerIn *logrus.Logger,
-	sampleInterval time.Duration,
-	statusTimeoutOverride int,
-	httpRetriesOverride int,
-	maxIdleConnsOverride int,
-	maxIdleConnsPerHostOverride int) error {
+// NewPowerStatusMonitor validates configuration and creates a PowerStatusMonitor.
+// Call Start(ctx) to launch the background polling goroutines.
+func NewPowerStatusMonitor(cfg PowerStatusConfig) (*PowerStatusMonitor, error) {
+	if cfg.HSM == nil {
+		return nil, fmt.Errorf("must supply valid HSM handle")
+	}
+	if cfg.Storage == nil {
+		return nil, fmt.Errorf("must supply valid storage provider")
+	}
+	if cfg.Credentials == nil && cfg.VaultEnabled {
+		return nil, fmt.Errorf("must supply valid credential store handle when vault is enabled")
+	}
+	if cfg.TaskRunner == nil {
+		return nil, fmt.Errorf("must supply valid task runner service handle")
+	}
+	if cfg.SampleInterval < time.Second {
+		return nil, fmt.Errorf("power monitor sample interval must be >= 1 second")
+	}
+	if cfg.Logger == nil {
+		return nil, fmt.Errorf("must supply valid logger")
+	}
 
-	if loggerIn == nil {
-		glogger = logrus.New()
+	log := cfg.Logger
+	statusTimeout := cfg.StatusTimeout
+	if statusTimeout <= 0 {
+		statusTimeout = 30
+	}
+	httpRetries := cfg.HTTPRetries
+	if httpRetries < 0 {
+		httpRetries = 3
+	}
+	maxIdleConns := cfg.MaxIdleConns
+	if maxIdleConns <= 0 {
+		maxIdleConns = 4000
+	}
+	maxIdleConnsPerHost := cfg.MaxIdleConnsPerHost
+	if maxIdleConnsPerHost <= 0 {
+		maxIdleConnsPerHost = 4
+	}
+	masterInterval := cfg.MasterInterval
+	if masterInterval <= 0 {
+		masterInterval = 15
+	}
+	jawsCfg := cfg.Jaws
+	if jawsCfg.Enabled && jawsCfg.MonitorInterval <= 0 {
+		log.Errorf("Invalid value of JAWS_MONITOR_INTERVAL, defaulting to 30")
+		jawsCfg.MonitorInterval = 30
+	}
+
+	m := &PowerStatusMonitor{
+		hsmHandle:           cfg.HSM,
+		kvStore:             cfg.Storage,
+		ccStore:             cfg.Credentials,
+		tloc:                cfg.TaskRunner,
+		vaultEnabled:        cfg.VaultEnabled,
+		podName:             cfg.PodName,
+		logger:              log,
+		statusTimeout:       statusTimeout,
+		httpRetries:         httpRetries,
+		maxIdleConns:        maxIdleConns,
+		maxIdleConnsPerHost: maxIdleConnsPerHost,
+		masterInterval:      masterInterval,
+		jawsConfig:          jawsCfg,
+		hwStateMap:          make(map[string]*componentPowerInfo),
+	}
+	m.sampleIntervalNanos.Store(int64(cfg.SampleInterval))
+	return m, nil
+}
+
+func (m *PowerStatusMonitor) sampleInterval() time.Duration {
+	return time.Duration(m.sampleIntervalNanos.Load())
+}
+
+// Start launches the hardware power status polling loop (and the JAWS PDU
+// polling loop when enabled) until Stop is called or ctx is cancelled.
+// Calling Start while already running is a no-op.
+func (m *PowerStatusMonitor) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancel != nil {
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	m.stopped = false
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.monitorHW(runCtx)
+	}()
+	if m.jawsConfig.Enabled {
+		m.logger.Infof("Monitoring JAWS devices.")
+		m.logger.Infof("Using JAWS_MONITOR_INTERVAL: %v", m.jawsConfig.MonitorInterval)
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.runJawsMonitor(runCtx)
+		}()
 	} else {
-		glogger = loggerIn
+		m.logger.Infof("JAWS Monitoring set to False")
 	}
-
-	if domGlb.HSM == nil {
-		return fmt.Errorf("ERROR: must supply valid HSM handle.")
-	}
-	if domGlb.DSP == nil {
-		return fmt.Errorf("ERROR: must supply valid storage object.")
-	}
-	if domGlb.CS == nil {
-		if domGlb.VaultEnabled {
-			return fmt.Errorf("ERROR: must supply valid component cred store handle.")
-		}
-	}
-	if domGlb.RFTloc == nil {
-		return fmt.Errorf("ERROR: must supply valid Task Runner Service handle.")
-	}
-	if sampleInterval < time.Second {
-		return fmt.Errorf("ERROR: power monitor sample interval must be >= 1 second.")
-	}
-
-	hsmHandle = domGlb.HSM
-	kvStore = domGlb.DSP
-	ccStore = domGlb.CS
-	tloc = domGlb.RFTloc
-	pmSampleInterval = sampleInterval
-	serviceRunning = domGlb.Running
-	vaultEnabled = domGlb.VaultEnabled
-	statusTimeout = statusTimeoutOverride
-	httpRetries = httpRetriesOverride
-	maxIdleConns = maxIdleConnsOverride
-	maxIdleConnsPerHost = maxIdleConnsPerHostOverride
-
-	go monitorHW()
-	return nil
 }
 
-// Stop power status monitoring.
-func PowerStatusMonitorStop() {
-	pstateMonitorRunning = false
+// Stop cancels all background polling goroutines and waits for them to exit.
+func (m *PowerStatusMonitor) Stop() {
+	m.mu.Lock()
+	m.stopped = true
+	cancel := m.cancel
+	m.cancel = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		m.wg.Wait()
+	}
 }
 
-// Change the power status monitoring interval, on the fly.
-func PowerStatusMonitorChangeInterval(newInterval time.Duration) error {
+// ChangeInterval changes the power status monitoring interval on the fly.
+func (m *PowerStatusMonitor) ChangeInterval(newInterval time.Duration) error {
 	if newInterval < time.Second {
-		return fmt.Errorf("ERROR: power monitor sample interval must be >= 1 second.")
+		return fmt.Errorf("power monitor sample interval must be >= 1 second")
 	}
-	pmSampleInterval = newInterval
+	m.sampleIntervalNanos.Store(int64(newInterval))
 	return nil
 }
 
@@ -182,7 +283,7 @@ func PowerStatusMonitorChangeInterval(newInterval time.Duration) error {
 // pwrStateFilter:  Power state filter.
 // mgmtStateFilter: Management state filter.
 // Return:          Passback object populated with model.PowerStatus object.
-func GetPowerStatus(xnames []string,
+func (m *PowerStatusMonitor) GetPowerStatus(xnames []string,
 	pwrStateFilter pcsmodel.PowerStateFilter,
 	mgmtStateFilter pcsmodel.ManagementStateFilter) (pb pcsmodel.Passback) {
 	//Grab all KVs from ETCD, cycle through them to make a map, then
@@ -192,7 +293,7 @@ func GetPowerStatus(xnames []string,
 	// TODO: We should consider the performance and scaling impact of
 	// retrieving status for every single component in the system if the
 	// caller only wants the status of a few components.
-	statusObj, err := kvStore.GetAllPowerStatus()
+	statusObj, err := m.kvStore.GetAllPowerStatus()
 	if err != nil {
 		//TODO: we don't have an HTTP status code from a failed
 		//GetAllPowerStatus() call; might need to pass that back in a
@@ -302,12 +403,12 @@ func GetPowerStatus(xnames []string,
 
 // Update the cached HW state map using HSM.  This will add new components
 // to the map but not the actual HW states.
-func updateComponentMap() error {
+func (m *PowerStatusMonitor) updateComponentMap() error {
 	fname := "updateComponentMap()"
 
 	//Get all components in HSM
 
-	compMap, err := hsmHandle.FillHSMData([]string{"all"})
+	compMap, err := m.hsmHandle.FillHSMData([]string{"all"})
 	if err != nil {
 		return fmt.Errorf("Error fetching HSM data: %v", err)
 	}
@@ -322,15 +423,15 @@ func updateComponentMap() error {
 	//components are removed from HSM, we'll remove them from our internal
 	//map too, so we don't keep trying to contact BMCs that may not exist.
 
-	hwStateMapLock.Lock()
-	defer hwStateMapLock.Unlock()
+	m.hwStateMapLock.Lock()
+	defer m.hwStateMapLock.Unlock()
 
-	for k := range hwStateMap {
+	for k := range m.hwStateMap {
 		_, ok := compMap[k]
 		if !ok {
-			glogger.Infof("Removing '%s' from local map (no longer in HSM component list).", k)
-			delete(hwStateMap, k)
-			kvStore.DeletePowerStatus(k)
+			m.logger.Infof("Removing '%s' from local map (no longer in HSM component list).", k)
+			delete(m.hwStateMap, k)
+			m.kvStore.DeletePowerStatus(k)
 		}
 	}
 
@@ -363,7 +464,7 @@ func updateComponentMap() error {
 		case xnametypes.CDUMgmtSwitch:
 			fallthrough
 		case xnametypes.CabinetPDUPowerConnector:
-			existing, ok := hwStateMap[v.BaseData.ID]
+			existing, ok := m.hwStateMap[v.BaseData.ID]
 			if ok {
 				// Refresh HSM metadata in place so late discovery updates
 				// populate entries created before ComponentEndpoints existed
@@ -384,10 +485,10 @@ func updateComponentMap() error {
 				newComp.HSMData.PowerActionURI = v.PowerActionURI
 				newComp.HSMData.PowerCapURI = v.PowerCapURI
 				newComp.PSComp.LastUpdated = time.Now()
-				hwStateMap[v.BaseData.ID] = &newComp
+				m.hwStateMap[v.BaseData.ID] = &newComp
 			}
 		default:
-			glogger.Tracef("%s: Component type not handled: %s", fname, string(v.BaseData.Type))
+			m.logger.Tracef("%s: Component type not handled: %s", fname, string(v.BaseData.Type))
 		}
 	}
 
@@ -398,40 +499,40 @@ func updateComponentMap() error {
 // cred info.  If a previous RF access failed due to bad creds, those creds
 // will be deleted from the HW map entry, causing them to get re-populated
 // here.
-func updateVaultCreds() error {
+func (m *PowerStatusMonitor) updateVaultCreds() error {
 	tmpMap := make(map[string]*componentPowerInfo)
 
-	hwStateMapLock.RLock()
-	for k, v := range hwStateMap {
+	m.hwStateMapLock.RLock()
+	for k, v := range m.hwStateMap {
 		if v.BmcUsername == "" || v.BmcPassword != "" {
 			tmpMap[k] = v
 		}
 	}
-	hwStateMapLock.RUnlock()
+	m.hwStateMapLock.RUnlock()
 
-	err := getVaultCredsAll(tmpMap)
+	err := m.getVaultCredsAll(tmpMap)
 	return err
 }
 
-func getVaultCredsAll(compMap map[string]*componentPowerInfo) error {
+func (m *PowerStatusMonitor) getVaultCredsAll(compMap map[string]*componentPowerInfo) error {
 	var un, pw string
 	var err error
 	fname := "getVaultCredsAll()"
 
-	if !vaultEnabled || ccStore == nil {
-		glogger.Warnf("%s: Vault is disabled.", fname)
+	if !m.vaultEnabled || m.ccStore == nil {
+		m.logger.Warnf("%s: Vault is disabled.", fname)
 		return nil
 	}
 
 	//The credstore layer caches creds, so this should be fast.
 
 	for k, v := range compMap {
-		un, pw, err = ccStore.GetControllerCredentials(k)
+		un, pw, err = m.ccStore.GetControllerCredentials(k)
 		if err != nil {
 			return fmt.Errorf("ERROR: Can't get BMC creds for '%s': %v", k, err)
 		}
 		if un == "" || pw == "" {
-			glogger.Warnf("%s: Missing/empty creds for '%s'", fname, k)
+			m.logger.Warnf("%s: Missing/empty creds for '%s'", fname, k)
 		}
 		v.BmcUsername = un
 		v.BmcPassword = pw
@@ -449,13 +550,13 @@ func getVaultCredsAll(compMap map[string]*componentPowerInfo) error {
 //
 // So for now, if there is no Response data and Err is nil, we will consider
 // that a 204.  If there is no Response and Err is populated, it will be a 500.
-func getStatusCode(tp *taskrun.HttpTask) int {
+func (m *PowerStatusMonitor) getStatusCode(tp *taskrun.HttpTask) int {
 	var ecode int
 	if tp.Request.Response != nil {
 		ecode = int(tp.Request.Response.StatusCode)
 	} else {
 		if tp.Err != nil {
-			glogger.Tracef("getStatusCode, no response, err: '%v'", tp.Err)
+			m.logger.Tracef("getStatusCode, no response, err: '%v'", tp.Err)
 			ecode = int(http.StatusInternalServerError)
 		} else {
 			ecode = int(http.StatusNoContent)
@@ -465,7 +566,7 @@ func getStatusCode(tp *taskrun.HttpTask) int {
 }
 
 // Fetch actual hardware status from hardware.
-func getHWStatesFromHW() error {
+func (m *PowerStatusMonitor) getHWStatesFromHW() error {
 	var url string
 	var rspErr error
 	var powerState pcsmodel.PowerStateFilter
@@ -480,21 +581,21 @@ func getHWStatesFromHW() error {
 	// connection pool to stay open between polling intervals so they
 	// can be reused for the next poll.  Thus, we set it to the worst case
 	// time it takes for one poll (statusTimeout) plus the time until
-	// the next poll (pmSampleInterval).  We then add an additional 50% to
+	// the next poll (sampleInterval).  We then add an additional 50% to
 	// that sum for a buffer (ie. multiply by 150%).
 
-	idleConnTimeout := (statusTimeout + int(pmSampleInterval/time.Second)) * 15 / 10
+	idleConnTimeout := (m.statusTimeout + int(m.sampleInterval()/time.Second)) * 15 / 10
 
 	sourceTL := taskrun.HttpTask{
-		Timeout: time.Duration(statusTimeout) * time.Second,
+		Timeout: time.Duration(m.statusTimeout) * time.Second,
 		CPolicy: taskrun.ClientPolicy{
 			Retry: taskrun.RetryPolicy{
-				Retries: httpRetries,
+				Retries: m.httpRetries,
 			},
 			Tx: taskrun.HttpTxPolicy{
 				Enabled:             true,
-				MaxIdleConns:        maxIdleConns,
-				MaxIdleConnsPerHost: maxIdleConnsPerHost,
+				MaxIdleConns:        m.maxIdleConns,
+				MaxIdleConnsPerHost: m.maxIdleConnsPerHost,
 				IdleConnTimeout:     time.Duration(idleConnTimeout) * time.Second,
 			},
 		},
@@ -502,7 +603,7 @@ func getHWStatesFromHW() error {
 
 	//Get vault creds where needed
 
-	cerr := updateVaultCreds()
+	cerr := m.updateVaultCreds()
 	if cerr != nil {
 		return cerr
 	}
@@ -514,12 +615,12 @@ func getHWStatesFromHW() error {
 	//Use TRS to get all HW states.  Create a map so the TRS task completion
 	//notifications can map back to an XName.
 
-	taskList := tloc.CreateTaskList(&sourceTL, len(hwStateMap))
+	m.hwStateMapLock.RLock()
+	taskList := m.tloc.CreateTaskList(&sourceTL, len(m.hwStateMap))
 	activeTasks := 0
 	taskIX := 0
 
-	hwStateMapLock.RLock()
-	for k, v := range hwStateMap { //key is component XName, val is HSM RF EP info
+	for k, v := range m.hwStateMap { //key is component XName, val is HSM RF EP info
 		ctype := xnametypes.GetHMSType(k)
 		switch ctype {
 		case xnametypes.NodeBMC:
@@ -544,12 +645,12 @@ func getHWStatesFromHW() error {
 			fallthrough
 		case xnametypes.CabinetPDUPowerConnector:
 			if v.HSMData.RfFQDN == "" || v.HSMData.PowerStatusURI == "" {
-				glogger.Warnf("%s: Missing FQDN or power status URI for %s", fname, k)
+				m.logger.Warnf("%s: Missing FQDN or power status URI for %s", fname, k)
 				taskList[taskIX].Ignore = true
 				taskIX++
 				// PDU JAWS Device, handled in its own monitoring loop
 				// (only skipped when that loop is actually enabled)
-			} else if isJawsURI(v.HSMData.PowerStatusURI) && JawsMonitorEnabled() {
+			} else if isJawsURI(v.HSMData.PowerStatusURI) && m.JawsMonitorEnabled() {
 				taskList[taskIX].Ignore = true
 				taskIX++
 			} else {
@@ -572,26 +673,26 @@ func getHWStatesFromHW() error {
 			}
 
 		default:
-			glogger.Errorf("%s: Component type not handled: %s", fname, string(ctype))
+			m.logger.Errorf("%s: Component type not handled: %s", fname, string(ctype))
 			taskList[taskIX].Ignore = true
 			taskIX++
 		}
 	}
-	hwStateMapLock.RUnlock()
+	m.hwStateMapLock.RUnlock()
 
 	if activeTasks == 0 {
-		glogger.Warnf("%s: No TRS tasks to launch", fname)
-		tloc.Close(taskList)
+		m.logger.Warnf("%s: No TRS tasks to launch", fname)
+		m.tloc.Close(taskList)
 		return nil
 	}
 
 	//Launch
 
-	glogger.Infof("%s: Initiating %d/%d status requests to BMCs "+
+	m.logger.Infof("%s: Initiating %d/%d status requests to BMCs "+
 		"(timeout %v) (%s)",
-		fname, activeTasks, taskIX, statusTimeout, GLOB.PodName)
+		fname, activeTasks, taskIX, m.statusTimeout, m.podName)
 
-	rchan, err := tloc.Launch(taskList)
+	rchan, err := m.tloc.Launch(taskList)
 	if err != nil {
 		return fmt.Errorf("%s: TRS Launch() error: %v.", fname, err)
 	}
@@ -612,7 +713,7 @@ func getHWStatesFromHW() error {
 			fqdn = fqdnArr[0]
 		}
 		if xname == "" {
-			glogger.Errorf("%s: INTERNAL ERROR: xname not found in task headers! Can't process response.",
+			m.logger.Errorf("%s: INTERNAL ERROR: xname not found in task headers! Can't process response.",
 				fname)
 
 			// Still need to drain and close the response body
@@ -620,14 +721,14 @@ func getHWStatesFromHW() error {
 		} else {
 			rmp := rspStuff{task: task}
 
-			glogger.Tracef("%s: Task %d complete, xname: %s, FQDN: %s, "+
+			m.logger.Tracef("%s: Task %d complete, xname: %s, FQDN: %s, "+
 				"URL: '%s', status code: %d (rchan status: %d/%d)",
 				fname, nDone+1, xname, fqdn,
-				task.Request.URL.Path, getStatusCode(task),
+				task.Request.URL.Path, m.getStatusCode(task),
 				len(rchan), cap(rchan))
 
 			if task.Request.Response != nil {
-				glogger.Tracef("%s: Response received from %s,%s,%s, status: %d",
+				m.logger.Tracef("%s: Response received from %s,%s,%s, status: %d",
 					fname, xname, fqdn, task.Request.URL.Path,
 					task.Request.Response.StatusCode)
 
@@ -642,7 +743,7 @@ func getHWStatesFromHW() error {
 				// free up the entire response structure.  This prevents it
 				// from attempting to be unmarshalled later
 				if rspErr != nil {
-					glogger.Errorf("%s: ERROR reading response body for '%s' '%s' '%s': %v",
+					m.logger.Errorf("%s: ERROR reading response body for '%s' '%s' '%s': %v",
 						fname, xname, fqdn, task.Request.URL.Path, rspErr)
 					rmp.body = nil
 					task.Request.Response = nil
@@ -652,7 +753,7 @@ func getHWStatesFromHW() error {
 				if task.Err != nil {
 					rspErr = task.Err
 				}
-				glogger.Errorf("%s: ERROR no response body for '%s' '%s' "+
+				m.logger.Errorf("%s: ERROR no response body for '%s' '%s' "+
 					"'%s', err: %v (rchan status: %d/%d)",
 					fname, xname, fqdn, task.Request.URL.Path,
 					rspErr, len(rchan), cap(rchan))
@@ -665,10 +766,10 @@ func getHWStatesFromHW() error {
 			break
 		}
 	}
-	tloc.Close(taskList)
+	m.tloc.Close(taskList)
 	close(rchan)
 
-	glogger.Infof("%s: Processing BMC status responses (%s)", fname, GLOB.PodName)
+	m.logger.Infof("%s: Processing BMC status responses (%s)", fname, m.podName)
 
 	//For each response, get the XName via Request.Header["XName"].
 	//Get it's type via Request.Header["CType"].
@@ -694,13 +795,13 @@ func getHWStatesFromHW() error {
 
 		if v.task.Request.Response == nil {
 			//TODO: should this "ride through" transient failures?
-			updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+			m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 				pcsmodel.ManagementStateFilter_unavailable,
 				"No response from target")
 			continue
 		}
 
-		scode := getStatusCode(v.task)
+		scode := m.getStatusCode(v.task)
 
 		switch scode {
 		case http.StatusBadRequest:
@@ -718,25 +819,27 @@ func getHWStatesFromHW() error {
 		case http.StatusBadGateway:
 			fallthrough
 		case http.StatusServiceUnavailable:
-			glogger.Errorf("%s: Bad response from '%s', power state undefined: %d/%s",
+			m.logger.Errorf("%s: Bad response from '%s', power state undefined: %d/%s",
 				fname, xname, scode, http.StatusText(scode))
-			updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+			m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 				pcsmodel.ManagementStateFilter_unavailable,
 				v.task.Request.Response.Status)
 
 		case http.StatusUnauthorized:
-			updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+			m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 				pcsmodel.ManagementStateFilter_unavailable,
 				v.task.Request.Response.Status)
 			//Insure the next sweep gets new creds from Vault.
-			hwStateMapLock.RLock()
-			hwStateMap[xname].BmcUsername = ""
-			hwStateMap[xname].BmcPassword = ""
-			hwStateMapLock.RUnlock()
+			m.hwStateMapLock.Lock()
+			if comp, ok := m.hwStateMap[xname]; ok {
+				comp.BmcUsername = ""
+				comp.BmcPassword = ""
+			}
+			m.hwStateMapLock.Unlock()
 
 		default:
 			if scode >= 206 {
-				updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+				m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 					pcsmodel.ManagementStateFilter_unavailable,
 					v.task.Request.Response.Status)
 			} else {
@@ -744,7 +847,7 @@ func getHWStatesFromHW() error {
 			}
 		}
 
-		glogger.Tracef("%s: %s needState: %t", fname, xname, needState)
+		m.logger.Tracef("%s: %s needState: %t", fname, xname, needState)
 		if !needState {
 			continue
 		}
@@ -754,9 +857,9 @@ func getHWStatesFromHW() error {
 		rqURL := v.task.Request.URL.Path
 
 		if string(v.body) == "" {
-			glogger.Errorf("%s: ERROR no response body for '%s' '%s' '%s'", fname, xname, fqdn, rqURL)
+			m.logger.Errorf("%s: ERROR no response body for '%s' '%s' '%s'", fname, xname, fqdn, rqURL)
 			//Power state unknown, but got a response, so mgmt state OK
-			updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+			m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 				pcsmodel.ManagementStateFilter_available,
 				"Unable to read response body")
 			continue
@@ -769,26 +872,26 @@ func getHWStatesFromHW() error {
 			fallthrough
 		case xnametypes.ChassisBMC:
 			//Any valid response means ON
-			updateHWState(xname, pcsmodel.PowerStateFilter_On, pcsmodel.ManagementStateFilter_available, "")
+			m.updateHWState(xname, pcsmodel.PowerStateFilter_On, pcsmodel.ManagementStateFilter_available, "")
 
 		case xnametypes.Node:
 			//Nodes: look for "PowerState" in response payload.
 			var info rf.ComputerSystem
 			err = json.Unmarshal(v.body, &info)
 			if err != nil {
-				glogger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
+				m.logger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
 				//Power state unknown, but got a response, so mgmt state OK
-				updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+				m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 					pcsmodel.ManagementStateFilter_available,
 					"Unable to unmarshal power payload")
 				break
 			}
 			powerState, err = pcsmodel.ToPowerStateFilter(info.PowerState)
 			if err != nil {
-				glogger.Errorf("%s: Invalid power state from HW: '%s', setting to undefined.", fname, info.PowerState)
+				m.logger.Errorf("%s: Invalid power state from HW: '%s', setting to undefined.", fname, info.PowerState)
 				powerState = pcsmodel.PowerStateFilter_Undefined
 			}
-			updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
+			m.updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
 
 		case xnametypes.Chassis:
 			fallthrough
@@ -798,15 +901,15 @@ func getHWStatesFromHW() error {
 			var info rf.Chassis
 			err = json.Unmarshal(v.body, &info)
 			if err != nil {
-				glogger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
+				m.logger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
 				//Power state unknown, but got a response, so mgmt state OK
-				updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+				m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 					pcsmodel.ManagementStateFilter_available,
 					"Unable to unmarshal power payload")
 				break
 			}
 			powerState, _ = pcsmodel.ToPowerStateFilter(info.PowerState)
-			updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
+			m.updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
 
 		case xnametypes.MgmtSwitch:
 			fallthrough
@@ -816,44 +919,44 @@ func getHWStatesFromHW() error {
 			var info rf.Chassis
 			err = json.Unmarshal(v.body, &info)
 			if err != nil {
-				glogger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
+				m.logger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
 				//Power state unknown, but got a response, so mgmt state OK
-				updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+				m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 					pcsmodel.ManagementStateFilter_available,
 					"Unable to unmarshal power payload")
 				break
 			}
 			if strings.ToLower(string(info.Status.State)) == "unavailableoffline" {
-				updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+				m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 					pcsmodel.ManagementStateFilter_unavailable,
 					"Management switch is unreachable")
 			} else {
 				powerState, _ = pcsmodel.ToPowerStateFilter(info.PowerState)
-				updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
+				m.updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
 			}
 
 		case xnametypes.CabinetPDUPowerConnector:
 			var info rf.Outlet
 			err = json.Unmarshal(v.body, &info)
 			if err != nil {
-				glogger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
+				m.logger.Errorf("%s: ERROR unmarshalling power payload for '%s': %v", fname, rqURL, err)
 				//Power state unknown, but got a response, so mgmt state OK
-				updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+				m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 					pcsmodel.ManagementStateFilter_available,
 					"Unable to unmarshal power payload")
 				break
 			}
 			powerState, _ = pcsmodel.ToPowerStateFilter(info.PowerState)
-			updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
+			m.updateHWState(xname, powerState, pcsmodel.ManagementStateFilter_available, "")
 		default:
-			glogger.Errorf("%s: Error: %s: unknown component type.", fname, ctype)
-			updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
+			m.logger.Errorf("%s: Error: %s: unknown component type.", fname, ctype)
+			m.updateHWState(xname, pcsmodel.PowerStateFilter_Undefined,
 				pcsmodel.ManagementStateFilter_available,
 				"Unknown component type")
 		}
 	}
 
-	glogger.Infof("%s: Done processing BMC responses (%s)", fname, GLOB.PodName)
+	m.logger.Infof("%s: Done processing BMC responses (%s)", fname, m.podName)
 
 	return nil
 }
@@ -863,62 +966,64 @@ func getHWStatesFromHW() error {
 // Since we are using TRS that should be OK -- small systems thread off the
 // work, large systems will use remote/worker mode which will shard things for
 // us.
-func monitorHW() {
-	//Make sure we only start this thread once.
-
-	if pstateMonitorRunning {
-		return
-	}
-
-	pstateMonitorRunning = true
+func (m *PowerStatusMonitor) monitorHW(ctx context.Context) {
 	for {
-		//Check for exit conditions
-		if !pstateMonitorRunning || !(*serviceRunning) {
+		if ctx.Err() != nil {
 			return
 		}
 
-		time.Sleep(pmSampleInterval)
-
-		if !isPowerStatusMaster.Load() {
-			isPowerStatusMaster.Store(getPowerStatusMaster())
+		timer := time.NewTimer(m.sampleInterval())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 
-		if !isPowerStatusMaster.Load() {
+		if ctx.Err() != nil {
+			return
+		}
+
+		if !m.isPowerStatusMaster.Load() {
+			m.isPowerStatusMaster.Store(m.getPowerStatusMaster(ctx))
+		}
+
+		if !m.isPowerStatusMaster.Load() {
 			continue
 		}
 
 		//Get map of all components in HSM and their BMCs.  This maybe only
 		//needs to be done once in a while.
 
-		err := updateComponentMap()
+		err := m.updateComponentMap()
 		if err != nil {
-			glogger.Errorf("Error getting component list from HSM: %v", err)
+			m.logger.Errorf("Error getting component list from HSM: %v", err)
 		} else {
 			//Update the current power states of all components in the component
 			//map by reading the actual hardware.
-			if err = getHWStatesFromHW(); err != nil {
-				glogger.Errorf("ERROR getting HW states: %v", err)
+			if err = m.getHWStatesFromHW(); err != nil {
+				m.logger.Errorf("ERROR getting HW states: %v", err)
 			}
 		}
 
-		if err = flushPendingSmdPowerStates(); err != nil {
-			glogger.Errorf("ERROR updating SMD power states: %v", err)
+		if err = m.flushPendingSmdPowerStates(); err != nil {
+			m.logger.Errorf("ERROR updating SMD power states: %v", err)
 		}
 	}
 }
 
 // Update the HW state of all components, in our backing store.
 
-func updateHWState(xname string, hwState pcsmodel.PowerStateFilter,
+func (m *PowerStatusMonitor) updateHWState(xname string, hwState pcsmodel.PowerStateFilter,
 	mgmtState pcsmodel.ManagementStateFilter, errInfo string) {
 	funcname := "updateHWState()"
 
-	hwStateMapLock.Lock()
-	comp, ok := hwStateMap[xname]
+	m.hwStateMapLock.Lock()
+	comp, ok := m.hwStateMap[xname]
 	if !ok {
-		hwStateMapLock.Unlock()
+		m.hwStateMapLock.Unlock()
 		//Something's wrong...
-		glogger.Errorf("%s: INTERNAL ERROR: no HW map entry for '%s'",
+		m.logger.Errorf("%s: INTERNAL ERROR: no HW map entry for '%s'",
 			funcname, xname)
 		return
 	}
@@ -930,7 +1035,7 @@ func updateHWState(xname string, hwState pcsmodel.PowerStateFilter,
 
 	if hwStateStr == strings.ToLower(comp.PSComp.PowerState) &&
 		mgmtStateStr == strings.ToLower(comp.PSComp.ManagementState) {
-		hwStateMapLock.Unlock()
+		m.hwStateMapLock.Unlock()
 		return
 	}
 
@@ -952,11 +1057,11 @@ func updateHWState(xname string, hwState pcsmodel.PowerStateFilter,
 	psc.Error = errInfo
 	psc.SupportedPowerTransitions = comp.PSComp.SupportedPowerTransitions
 	psc.LastUpdated = comp.PSComp.LastUpdated
-	hwStateMapLock.Unlock()
+	m.hwStateMapLock.Unlock()
 
-	err := kvStore.StorePowerStatus(psc)
+	err := m.kvStore.StorePowerStatus(psc)
 	if err != nil {
-		glogger.Errorf("%s: ERROR storing component state for '%s': %v",
+		m.logger.Errorf("%s: ERROR storing component state for '%s': %v",
 			funcname, xname, err)
 		return
 	}
@@ -1025,43 +1130,56 @@ func toPCSPowerActions(rfPowerActions []string) []string {
 
 // Attempts to become the power status master. Succeeds if there is no master
 // yet or the current master has stopped refreshing its timestamp.
-func getPowerStatusMaster() bool {
+func (m *PowerStatusMonitor) getPowerStatusMaster(ctx context.Context) bool {
 	now := time.Now()
-	staleAfter := time.Duration(powerStatusMasterInterval*3) * time.Second
-	acquired, err := kvStore.AcquirePowerStatusMaster(now, staleAfter)
+	staleAfter := time.Duration(m.masterInterval*3) * time.Second
+	acquired, err := m.kvStore.AcquirePowerStatusMaster(now, staleAfter)
 	if err != nil {
-		glogger.Errorf("ERROR while trying to become the power status master: %v", err)
+		m.logger.Errorf("ERROR while trying to become the power status master: %v", err)
 		return false
 	}
 	if !acquired {
 		return false
 	}
 
-	go startPowerStatusMaster(now)
+	m.mu.Lock()
+	if m.stopped || ctx.Err() != nil {
+		m.mu.Unlock()
+		return false
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		m.startPowerStatusMaster(ctx, now)
+	}()
 	return true
 }
 
-func startPowerStatusMaster(lastUpdated time.Time) {
-	glogger.Infof("Starting keep alive for power status master")
-	keepAlive := time.NewTicker(time.Duration(powerStatusMasterInterval) * time.Second)
+func (m *PowerStatusMonitor) startPowerStatusMaster(ctx context.Context, lastUpdated time.Time) {
+	m.logger.Infof("Starting keep alive for power status master")
+	keepAlive := time.NewTicker(time.Duration(m.masterInterval) * time.Second)
 	defer keepAlive.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			m.isPowerStatusMaster.Store(false)
+			return
 		case <-keepAlive.C:
-			if !pstateMonitorRunning || !(*serviceRunning) {
-				isPowerStatusMaster.Store(false)
+			if ctx.Err() != nil {
+				m.isPowerStatusMaster.Store(false)
 				return
 			}
 			now := time.Now()
-			success, err := kvStore.TASPowerStatusMaster(now, lastUpdated)
+			success, err := m.kvStore.TASPowerStatusMaster(now, lastUpdated)
 			if err != nil {
-				glogger.Errorf("ERROR while trying to refresh power status master: %v", err)
+				m.logger.Errorf("ERROR while trying to refresh power status master: %v", err)
 				continue
 			}
 			if !success {
 				// Someone else became master
-				glogger.Infof("Lost power status master")
-				isPowerStatusMaster.Store(false)
+				m.logger.Infof("Lost power status master")
+				m.isPowerStatusMaster.Store(false)
 				return
 			}
 			lastUpdated = now
@@ -1069,41 +1187,41 @@ func startPowerStatusMaster(lastUpdated time.Time) {
 	}
 }
 
-func flushPendingSmdPowerStates() error {
+func (m *PowerStatusMonitor) flushPendingSmdPowerStates() error {
 	type pendingUpdate struct {
 		comp     *componentPowerInfo
 		revision uint64
 	}
 	pending := make(map[string]pendingUpdate)
 	var updatedComponents []pcsmodel.PowerStatusComponent
-	hwStateMapLock.RLock()
-	for xname, comp := range hwStateMap {
+	m.hwStateMapLock.RLock()
+	for xname, comp := range m.hwStateMap {
 		if comp.smdPending {
 			pending[xname] = pendingUpdate{comp: comp, revision: comp.smdRevision}
 			updatedComponents = append(updatedComponents, comp.PSComp)
 		}
 	}
-	hwStateMapLock.RUnlock()
+	m.hwStateMapLock.RUnlock()
 	if len(updatedComponents) == 0 {
 		return nil
 	}
 
-	if err := updateSmdPowerState(updatedComponents); err != nil {
+	if err := m.updateSmdPowerState(updatedComponents); err != nil {
 		return err
 	}
 
-	hwStateMapLock.Lock()
+	m.hwStateMapLock.Lock()
 	for xname, update := range pending {
-		if comp := hwStateMap[xname]; comp == update.comp && comp.smdRevision == update.revision {
+		if comp := m.hwStateMap[xname]; comp == update.comp && comp.smdRevision == update.revision {
 			comp.smdPending = false
 		}
 	}
-	hwStateMapLock.Unlock()
-	glogger.Infof("Processed %d pending component updates for SMD", len(updatedComponents))
+	m.hwStateMapLock.Unlock()
+	m.logger.Infof("Processed %d pending component updates for SMD", len(updatedComponents))
 	return nil
 }
 
-func updateSmdPowerState(updatedComponents []pcsmodel.PowerStatusComponent) error {
+func (m *PowerStatusMonitor) updateSmdPowerState(updatedComponents []pcsmodel.PowerStatusComponent) error {
 	// The states we care about propagating to SMD, currently only On and Off?
 	// Looking at the SMD code, it implies that only On and Off should be updated
 	// via endpoints, the likes of Unknown, Empty are "internal" states:
@@ -1131,7 +1249,7 @@ func updateSmdPowerState(updatedComponents []pcsmodel.PowerStatusComponent) erro
 			continue
 		}
 
-		err := hsmHandle.BulkComponentStateUpdate(components, state)
+		err := m.hsmHandle.BulkComponentStateUpdate(components, state)
 		if err != nil {
 			return fmt.Errorf("Error performing SMD bulk state update: %v", err)
 		}

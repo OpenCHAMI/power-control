@@ -23,21 +23,17 @@
 package credstore
 
 import (
+	"context"
 	"errors"
 	"time"
 
 	compcredentials "github.com/Cray-HPE/hms-compcredentials"
 	securestorage "github.com/Cray-HPE/hms-securestorage"
 	base "github.com/Cray-HPE/hms-xname/xnametypes"
-	"github.com/sirupsen/logrus"
 )
 
 type MockStore struct {
 	Username, Password string
-}
-
-func (s *MockStore) Init(_ *CREDSTORE_GLOBALS) {
-	return
 }
 
 func (s *MockStore) IsReady() bool {
@@ -52,35 +48,43 @@ func (s *MockStore) GetControllerCredentials(_ string) (string, string, error) {
 	return s.GetCredentials("")
 }
 
-func (b *VAULTv0) Init(globals *CREDSTORE_GLOBALS) {
-	b.CredStoreGlobals = CREDSTORE_GLOBALS{}
-	b.CredStoreGlobals = *globals
-
-	if b.CredStoreGlobals.Logger == nil {
-		// Set up logger with defaults.
-		b.CredStoreGlobals.Logger = logrus.New()
+func NewVaultStore(ctx context.Context, cfg VaultConfig) (*VAULTv0, error) {
+	if cfg.Logger == nil {
+		return nil, errors.New("must supply valid logger")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	b.CredStoreGlobals.credsCacheMap = make(map[string]CompCredCached)
-	b.CredStoreGlobals.credStoreReady = false
-	for *b.CredStoreGlobals.Running {
+	b := &VAULTv0{
+		logger:            cfg.Logger,
+		credCacheDuration: cfg.CredCacheDuration,
+		vaultKeypath:      cfg.VaultKeypath,
+		credsCacheMap:     make(map[string]CompCredCached),
+	}
+	for ctx.Err() == nil {
 		if secureStorage, err := securestorage.NewVaultAdapter(""); err != nil {
-			b.CredStoreGlobals.Logger.Errorf("Unable to connect to Vault, err: %s! Trying again in 1 second...", err)
-			time.Sleep(1 * time.Second)
+			b.logger.Errorf("Unable to connect to Vault, err: %s! Trying again in 1 second...", err)
+			timer := time.NewTimer(1 * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 		} else {
-			b.CredStoreGlobals.Logger.Info("Connected to Vault.")
+			b.logger.Info("Connected to Vault.")
 
-			b.CredStoreGlobals.credStore = compcredentials.NewCompCredStore(b.CredStoreGlobals.VaultKeypath, secureStorage)
-			b.CredStoreGlobals.credStoreReady = true
-			return
+			b.credStore = compcredentials.NewCompCredStore(b.vaultKeypath, secureStorage)
+			b.credStoreReady = true
+			return b, nil
 		}
 	}
-
-	return
+	return nil, ctx.Err()
 }
 
 func (b *VAULTv0) IsReady() bool {
-	return b.CredStoreGlobals.credStoreReady
+	return b.credStoreReady
 }
 
 // Get the credentials for a specified xname. This will only go to vault if the
@@ -92,27 +96,32 @@ func (b *VAULTv0) GetCredentials(xname string) (user string, pw string, err erro
 		return
 	}
 
-	if creds, ok := b.CredStoreGlobals.credsCacheMap[xname]; ok && creds.Expire.After(time.Now()) {
+	b.mu.RLock()
+	creds, ok := b.credsCacheMap[xname]
+	b.mu.RUnlock()
+	if ok && creds.Expire.After(time.Now()) {
 		// Use what is cached if we have something and it hasn't expired
 		user = creds.User
 		pw = creds.Pw
 		return
 	}
 	// Get credentials from Vault
-	if b.CredStoreGlobals.credStoreReady {
-		credentials, credErr := b.CredStoreGlobals.credStore.GetCompCred(xname)
+	if b.credStoreReady {
+		credentials, credErr := b.credStore.GetCompCred(xname)
 		if credErr != nil {
 			err = credErr
 			return
 		} else {
 			user = credentials.Username
 			pw = credentials.Password
-			expire := time.Duration(b.CredStoreGlobals.CredCacheDuration) * time.Second
-			b.CredStoreGlobals.credsCacheMap[xname] = CompCredCached{
+			expire := time.Duration(b.credCacheDuration) * time.Second
+			b.mu.Lock()
+			b.credsCacheMap[xname] = CompCredCached{
 				User:   user,
 				Pw:     pw,
 				Expire: time.Now().Add(expire),
 			}
+			b.mu.Unlock()
 		}
 	} else {
 		err = errors.New("Credentials store not ready")

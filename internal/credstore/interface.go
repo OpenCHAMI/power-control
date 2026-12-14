@@ -22,12 +22,24 @@
 
 package credstore
 
+import (
+	"sync"
+
+	compcredentials "github.com/Cray-HPE/hms-compcredentials"
+	"github.com/sirupsen/logrus"
+)
+
 type VAULTv0 struct {
-	CredStoreGlobals CREDSTORE_GLOBALS
+	logger            logrus.Ext1FieldLogger
+	credCacheDuration int
+	vaultKeypath      string
+	credStoreReady    bool
+	mu                sync.RWMutex
+	credsCacheMap     map[string]CompCredCached
+	credStore         *compcredentials.CompCredStore
 }
 
 type CredStoreProvider interface {
-	Init(glb *CREDSTORE_GLOBALS)
 	IsReady() bool
 	GetCredentials(xname string) (string, string, error)
 	GetControllerCredentials(xname string) (string, string, error)

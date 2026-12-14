@@ -26,6 +26,7 @@ package domain
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,7 +44,6 @@ import (
 
 	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/hsm"
-	"github.com/openchami/power-control/v2/internal/logger"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
 	"github.com/openchami/power-control/v2/internal/taskrun"
@@ -51,68 +51,58 @@ import (
 
 type PwrStat_TS struct {
 	suite.Suite
+	logger       *logrus.Logger
+	hsm          hsm.HSMProvider
+	dsp          storage.StorageProvider
+	cs           credstore.CredStoreProvider
+	tlocRF       taskrun.TrsAPI
+	vaultEnabled bool
+	monitor      *PowerStatusMonitor
 }
 
-var tlogger = logrus.New()
-var domGlb DOMAIN_GLOBALS
-var domGlbInit = false
-var smURL string
-var running = true
+func (suite *PwrStat_TS) SetupSuite() {
+	suite.logger = logrus.New()
+	lsvcName := "PwrControlTest"
 
-func glbInit() {
-	if !domGlbInit {
-		var credStoreGlob credstore.CREDSTORE_GLOBALS
-		lsvcName := "PwrControlTest"
+	sprov := &storage.MEMStorage{Logger: suite.logger}
 
-		var TLOC_rf taskrun.TrsAPI
-		var CS credstore.CredStoreProvider
-		tcs := &credstore.VAULTv0{}
-		var HSM hsm.HSMProvider
-		HSM = &hsm.HSMv2{}
-		var DSP storage.StorageProvider
-		sprov := &storage.MEMStorage{Logger: tlogger}
-
-		vaultEnabled := false
-		if os.Getenv("VAULT_ENABLED") != "" {
-			vaultEnabled = true
+	suite.vaultEnabled = os.Getenv("VAULT_ENABLED") != ""
+	if suite.vaultEnabled {
+		vkp := os.Getenv("VAULT_KEYPATH")
+		if vkp == "" {
+			vkp = "hms-creds" //sane default
 		}
-
-		if vaultEnabled {
-			CS = tcs
-			vkp := os.Getenv("VAULT_KEYPATH")
-			if vkp == "" {
-				vkp = "hms-creds" //sane default
-			}
-			credStoreGlob.NewGlobals(tlogger, &running, 3600, vkp)
-			CS.Init(&credStoreGlob)
-		}
-
-		svcClient, _ := hms_certs.CreateRetryableHTTPClientPair("", 10, 5, 5)
-		hsmGlob := hsm.HSM_GLOBALS{
-			SvcName:       lsvcName,
-			Logger:        tlogger,
-			Running:       &running,
-			LockEnabled:   true,
-			SMUrl:         os.Getenv("SMS_SERVER"),
-			SVCHttpClient: svcClient,
-		}
-		HSM.Init(&hsmGlob)
-		smURL = hsmGlob.SMUrl
-
-		DSP = sprov
-		DSP.Init(tlogger)
-
-		winsec := &taskrun.TRSHTTPLocal{}
-		winsec.Logger = tlogger
-		TLOC_rf = winsec
-		TLOC_rf.Init(lsvcName, tlogger)
-
-		domGlb.NewGlobals(nil, TLOC_rf, nil, nil, svcClient,
-			&running, DSP, HSM, vaultEnabled, CS, 20000, 1440,
-			"power-status_test-pod")
-
-		domGlbInit = true
+		cs, err := credstore.NewVaultStore(context.Background(), credstore.VaultConfig{
+			Logger:            suite.logger,
+			CredCacheDuration: 3600,
+			VaultKeypath:      vkp,
+		})
+		suite.Require().NoError(err)
+		suite.cs = cs
 	}
+
+	svcClient, _ := hms_certs.CreateRetryableHTTPClientPair("", 10, 5, 5)
+	smURL := os.Getenv("SMS_SERVER")
+	if smURL == "" {
+		smURL = "http://localhost"
+	}
+	hsmProvider, err := hsm.NewHSMv2(hsm.Config{
+		SvcName:       lsvcName,
+		Logger:        suite.logger,
+		LockEnabled:   true,
+		SMUrl:         smURL,
+		SVCHttpClient: svcClient,
+	})
+	suite.Require().NoError(err)
+	suite.hsm = hsmProvider
+
+	suite.dsp = sprov
+	suite.dsp.Init(suite.logger)
+
+	winsec := &taskrun.TRSHTTPLocal{}
+	winsec.Logger = suite.logger
+	suite.tlocRF = winsec
+	suite.tlocRF.Init(lsvcName, suite.logger)
 }
 
 type bAuth struct {
@@ -206,24 +196,24 @@ func rediscoverNode(xname string) error {
 	return nil
 }
 
-func turnNodeOff(node *hsm.HsmData) error {
-	return nodePower(node, "Off")
+func (suite *PwrStat_TS) turnNodeOff(node *hsm.HsmData) error {
+	return suite.nodePower(node, "Off")
 }
 
-func turnNodeOn(node *hsm.HsmData) error {
-	return nodePower(node, "On")
+func (suite *PwrStat_TS) turnNodeOn(node *hsm.HsmData) error {
+	return suite.nodePower(node, "On")
 }
 
-func nodePower(node *hsm.HsmData, action string) error {
+func (suite *PwrStat_TS) nodePower(node *hsm.HsmData, action string) error {
 	var auth bAuth
 
 	//Get the creds from vault
 
-	if !vaultEnabled {
+	if !suite.vaultEnabled {
 		return fmt.Errorf("Vault not enabled, can't get creds for BMC.")
 	}
 
-	un, pw, cerr := domGlb.CS.GetControllerCredentials(node.BaseData.ID)
+	un, pw, cerr := suite.cs.GetControllerCredentials(node.BaseData.ID)
 	if cerr != nil {
 		return fmt.Errorf("Can't get creds for %s: %v", node.BaseData.ID, cerr)
 	}
@@ -276,8 +266,25 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 	t = suite.T()
 
 	//First initialize the power monitor
-	err := PowerStatusMonitorInit(&domGlb, tlogger, (5 * time.Second), 30, 3, 100, 2)
-	suite.Assert().Equal(nil, err, "PowerStatusMonitorInit() error: %v", err)
+	monitor, err := NewPowerStatusMonitor(PowerStatusConfig{
+		Storage:             suite.dsp,
+		HSM:                 suite.hsm,
+		Credentials:         suite.cs,
+		TaskRunner:          suite.tlocRF,
+		VaultEnabled:        suite.vaultEnabled,
+		PodName:             "power-status_test-pod",
+		Logger:              suite.logger,
+		SampleInterval:      5 * time.Second,
+		StatusTimeout:       30,
+		HTTPRetries:         3,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 2,
+	})
+	suite.Assert().Equal(nil, err, "NewPowerStatusMonitor() error: %v", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	monitor.Start(ctx)
+	suite.monitor = monitor
 
 	//Wait a while for the internal componant map to get updated.
 
@@ -285,7 +292,7 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 
 	//Get a list of components from HSM
 
-	compMap, cerr := domGlb.HSM.FillHSMData([]string{"all"})
+	compMap, cerr := suite.hsm.FillHSMData([]string{"all"})
 	suite.Assert().Equal(nil, cerr, "FillHSMData() failed: %v", cerr)
 
 	var comps []string
@@ -295,7 +302,7 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 
 	//Get the power states of each component
 
-	pb := GetPowerStatus(comps, pcsmodel.PowerStateFilter_Nil,
+	pb := monitor.GetPowerStatus(comps, pcsmodel.PowerStateFilter_Nil,
 		pcsmodel.ManagementStateFilter_Nil)
 
 	suite.Assert().Equal(http.StatusOK, pb.StatusCode,
@@ -322,7 +329,7 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 
 	//Ask for Off nodes.  There should be none.
 
-	pb = GetPowerStatus(comps, pcsmodel.PowerStateFilter_Off,
+	pb = monitor.GetPowerStatus(comps, pcsmodel.PowerStateFilter_Off,
 		pcsmodel.ManagementStateFilter_Nil)
 
 	suite.Assert().Equal(http.StatusOK, pb.StatusCode,
@@ -355,13 +362,13 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 	//Turn a node off.
 
 	t.Logf("Turning node %s off.", offNode)
-	err = turnNodeOff(compMap[offNode])
+	err = suite.turnNodeOff(compMap[offNode])
 	suite.Assert().Equal(nil, err, "Error turning off node '%s': %v", offNode, err)
 
 	//Wait for the monitor to catch up
 	time.Sleep(10 * time.Second)
 
-	pb = GetPowerStatus([]string{offNode}, pcsmodel.PowerStateFilter_Off,
+	pb = monitor.GetPowerStatus([]string{offNode}, pcsmodel.PowerStateFilter_Off,
 		pcsmodel.ManagementStateFilter_Nil)
 
 	suite.Assert().Equal(http.StatusOK, pb.StatusCode,
@@ -400,7 +407,7 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 		return
 	}
 
-	pb = GetPowerStatus(onNodes, pcsmodel.PowerStateFilter_On,
+	pb = monitor.GetPowerStatus(onNodes, pcsmodel.PowerStateFilter_On,
 		pcsmodel.ManagementStateFilter_Nil)
 
 	suite.Assert().Equal(http.StatusOK, pb.StatusCode,
@@ -443,7 +450,7 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 	t.Logf("Testing GetPowerStatus(), filtering for ERROR nodes.")
 
 	enodes := []string{"x1234c7s7b0n3", "x1000c0s0e0", "xyzzy"}
-	pb = GetPowerStatus(enodes, pcsmodel.PowerStateFilter_Nil,
+	pb = monitor.GetPowerStatus(enodes, pcsmodel.PowerStateFilter_Nil,
 		pcsmodel.ManagementStateFilter_Nil)
 
 	suite.Assert().Equal(http.StatusOK, pb.StatusCode,
@@ -477,7 +484,7 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 	//Wait for the monitor to catch up
 	time.Sleep(10 * time.Second)
 
-	pb = GetPowerStatus(comps, pcsmodel.PowerStateFilter_Nil,
+	pb = monitor.GetPowerStatus(comps, pcsmodel.PowerStateFilter_Nil,
 		pcsmodel.ManagementStateFilter_Nil)
 
 	suite.Assert().Equal(http.StatusOK, pb.StatusCode,
@@ -488,15 +495,14 @@ func (suite *PwrStat_TS) Test_PowerStatusMonitor() {
 	printCompList(t, "ALL COMPONENTS MINUS ONE", rcomp)
 
 	// Clean up
-	PowerStatusMonitorStop()
-	turnNodeOn(compMap[offNode])
+	monitor.Stop()
+	suite.turnNodeOn(compMap[offNode])
 	time.Sleep(10 * time.Second)
 	rediscoverNode(offNode)
 	time.Sleep(5 * time.Second)
 }
 
 func Test_PowerStatusStuff(t *testing.T) {
-	glbInit()
 	suite.Run(t, new(PwrStat_TS))
 }
 
@@ -525,34 +531,38 @@ func successfulRefreshBody(t *testing.T, req *http.Request) string {
 	return `{"ComponentEndpoints":[` + strings.Join(endpoints, ",") + `]}`
 }
 
-func setupComponentRefresh(t *testing.T, transport refreshTransport) *hsm.HSMv2 {
+func setupComponentRefresh(t *testing.T, maxComponentQuery int, transport refreshTransport) (*PowerStatusMonitor, *hsm.HSMv2) {
 	t.Helper()
-	previousHSM, previousMap, previousStore, previousLogger := hsmHandle, hwStateMap, kvStore, glogger
-	t.Cleanup(func() {
-		hsmHandle, hwStateMap, kvStore, glogger = previousHSM, previousMap, previousStore, previousLogger
-	})
-	glogger = logrus.New()
+	log := logrus.New()
 	store := &storage.MEMStorage{}
-	require.NoError(t, store.Init(glogger))
+	require.NoError(t, store.Init(log))
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	kvStore = store
-	hwStateMap = make(map[string]*componentPowerInfo)
+	client, err := hms_certs.CreateRetryableHTTPClientPair("", 1, 0, 1)
+	require.NoError(t, err)
+	client.SecureClient.HTTPClient.Transport = transport
+	t.Cleanup(client.CloseIdleConnections)
+	handle, err := hsm.NewHSMv2(hsm.Config{
+		SMUrl:             "http://smd",
+		SVCHttpClient:     client,
+		Logger:            log,
+		MaxComponentQuery: maxComponentQuery,
+	})
+	require.NoError(t, err)
+	monitor := &PowerStatusMonitor{
+		hsmHandle:  handle,
+		kvStore:    store,
+		logger:     log,
+		hwStateMap: make(map[string]*componentPowerInfo),
+	}
 	for _, id := range []string{"x0c0s0b0n0", "x0c0s1b0n0"} {
 		info := &componentPowerInfo{
 			PSComp:  pcsmodel.PowerStatusComponent{XName: id, PowerState: "on"},
 			HSMData: hsm.HsmData{RfFQDN: "previous-bmc", PowerStatusURI: "/previous/status", PowerActionURI: "/previous/reset"},
 		}
-		hwStateMap[id] = info
+		monitor.hwStateMap[id] = info
 		require.NoError(t, store.StorePowerStatus(info.PSComp))
 	}
-	client, err := hms_certs.CreateRetryableHTTPClientPair("", 1, 0, 1)
-	require.NoError(t, err)
-	client.SecureClient.HTTPClient.Transport = transport
-	t.Cleanup(client.CloseIdleConnections)
-	handle := &hsm.HSMv2{}
-	require.NoError(t, handle.Init(&hsm.HSM_GLOBALS{SMUrl: "http://smd", SVCHttpClient: client, Logger: glogger}))
-	hsmHandle = handle
-	return handle
+	return monitor, handle
 }
 
 func TestUpdateComponentMapPreservesSnapshotOnFailure(t *testing.T) {
@@ -580,7 +590,11 @@ func TestUpdateComponentMapPreservesSnapshotOnFailure(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			endpointCalls := 0
-			handle := setupComponentRefresh(t, func(req *http.Request) (*http.Response, error) {
+			maxQuery := 0
+			if testCase.laterBatch {
+				maxQuery = 1
+			}
+			monitor, _ := setupComponentRefresh(t, maxQuery, func(req *http.Request) (*http.Response, error) {
 				status, body := http.StatusOK, successfulRefreshBody(t, req)
 				if req.URL.Path == refreshEndpointPath {
 					endpointCalls++
@@ -590,19 +604,16 @@ func TestUpdateComponentMapPreservesSnapshotOnFailure(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			if testCase.laterBatch {
-				handle.HSMGlobals.MaxComponentQuery = 1
-			}
 			before := make(map[string]componentPowerInfo)
-			for id, info := range hwStateMap {
+			for id, info := range monitor.hwStateMap {
 				before[id] = *info
 			}
 
-			require.Error(t, updateComponentMap())
-			require.Len(t, hwStateMap, len(before))
+			require.Error(t, monitor.updateComponentMap())
+			require.Len(t, monitor.hwStateMap, len(before))
 			for id, info := range before {
-				require.Equal(t, &info, hwStateMap[id])
-				stored, err := kvStore.GetPowerStatus(id)
+				require.Equal(t, &info, monitor.hwStateMap[id])
+				stored, err := monitor.kvStore.GetPowerStatus(id)
 				require.NoError(t, err)
 				require.Equal(t, &info.PSComp, stored)
 			}
@@ -614,7 +625,7 @@ func TestUpdateComponentMapSuccessfulRefresh(t *testing.T) {
 	requests := 0
 	emptyEndpoints := false
 	emptyComponents := false
-	handle := setupComponentRefresh(t, func(req *http.Request) (*http.Response, error) {
+	monitor, handle := setupComponentRefresh(t, 0, func(req *http.Request) (*http.Response, error) {
 		requests++
 		body := successfulRefreshBody(t, req)
 		if emptyEndpoints && req.URL.Path == refreshEndpointPath {
@@ -626,9 +637,9 @@ func TestUpdateComponentMapSuccessfulRefresh(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 
-	require.NoError(t, updateComponentMap())
-	require.Len(t, hwStateMap, 2)
-	for _, info := range hwStateMap {
+	require.NoError(t, monitor.updateComponentMap())
+	require.Len(t, monitor.hwStateMap, 2)
+	for _, info := range monitor.hwStateMap {
 		require.Equal(t, "new-bmc", info.HSMData.RfFQDN)
 		require.Equal(t, "/redfish/v1/Systems/1", info.HSMData.PowerStatusURI)
 		require.Equal(t, "on", info.PSComp.PowerState)
@@ -665,25 +676,24 @@ func (s *pendingSMDTestStore) StorePowerStatus(pcsmodel.PowerStatusComponent) er
 	return nil
 }
 
-func setupPendingSMDTest(t *testing.T, update func([]string, string) error) {
+func setupPendingSMDTest(t *testing.T, update func([]string, string) error) *PowerStatusMonitor {
 	t.Helper()
-	previousHSM, previousMap, previousStore, previousLogger := hsmHandle, hwStateMap, kvStore, glogger
-	t.Cleanup(func() {
-		hsmHandle, hwStateMap, kvStore, glogger = previousHSM, previousMap, previousStore, previousLogger
-	})
-	hsmHandle = &pendingSMDTestProvider{update: update}
-	kvStore = &pendingSMDTestStore{}
-	glogger = logrus.New()
-	hwStateMap = map[string]*componentPowerInfo{
-		"x0m0p0v1": {PSComp: pcsmodel.PowerStatusComponent{
-			XName: "x0m0p0v1", PowerState: "on", ManagementState: "available",
-		}},
+	return &PowerStatusMonitor{
+		hsmHandle: &pendingSMDTestProvider{update: update},
+		kvStore:   &pendingSMDTestStore{},
+		logger:    logrus.New(),
+		hwStateMap: map[string]*componentPowerInfo{
+			"x0m0p0v1": {PSComp: pcsmodel.PowerStatusComponent{
+				XName: "x0m0p0v1", PowerState: "on", ManagementState: "available",
+			}},
+		},
 	}
 }
 
 func TestPendingSMDUpdateRetriesUnchangedState(t *testing.T) {
+	t.Parallel()
 	calls := 0
-	setupPendingSMDTest(t, func(xnames []string, state string) error {
+	monitor := setupPendingSMDTest(t, func(xnames []string, state string) error {
 		calls++
 		require.Equal(t, []string{"x0m0p0v1"}, xnames)
 		require.Equal(t, "off", state)
@@ -693,26 +703,23 @@ func TestPendingSMDUpdateRetriesUnchangedState(t *testing.T) {
 		return nil
 	})
 
-	updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
-	require.Error(t, flushPendingSmdPowerStates())
-	updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
-	require.NoError(t, flushPendingSmdPowerStates())
-	require.NoError(t, flushPendingSmdPowerStates())
+	monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
+	require.Error(t, monitor.flushPendingSmdPowerStates())
+	monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
 	require.Equal(t, 2, calls)
 }
 
 func TestPendingSMDUpdateFromJawsBetweenSweeps(t *testing.T) {
+	t.Parallel()
 	var states []string
-	setupPendingSMDTest(t, func(xnames []string, state string) error {
+	monitor := setupPendingSMDTest(t, func(xnames []string, state string) error {
 		require.Equal(t, []string{"x0m0p0v1"}, xnames)
 		states = append(states, state)
 		return nil
 	})
-	previousLogger := logger.Log
-	logger.Log = logrus.New()
-	t.Cleanup(func() { logger.Log = previousLogger })
-	client := jawsHTTPClient()
-	transport := client.HTTPClient.Transport
+	client := monitor.jawsHTTPClient()
 	client.HTTPClient.Transport = refreshTransport(func(req *http.Request) (*http.Response, error) {
 		require.Equal(t, "/jaws/monitor/outlets", req.URL.Path)
 		return &http.Response{
@@ -720,46 +727,48 @@ func TestPendingSMDUpdateFromJawsBetweenSweeps(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader(`[{"id":"A_1","state":"off"}]`)),
 		}, nil
 	})
-	t.Cleanup(func() { client.HTTPClient.Transport = transport })
 
-	JawsLoad("x0m0", "pdu.example", "", "")
-	JawsLoad("x0m0", "pdu.example", "", "")
-	require.NoError(t, flushPendingSmdPowerStates())
-	require.NoError(t, flushPendingSmdPowerStates())
+	monitor.JawsLoad("x0m0", "pdu.example", "", "")
+	monitor.JawsLoad("x0m0", "pdu.example", "", "")
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
 	require.Equal(t, []string{"off"}, states)
 }
 
 func TestPendingSMDUpdateKeepsChangesDuringSend(t *testing.T) {
+	t.Parallel()
 	var states []string
-	setupPendingSMDTest(t, func(xnames []string, state string) error {
+	var monitor *PowerStatusMonitor
+	monitor = setupPendingSMDTest(t, func(xnames []string, state string) error {
 		require.Equal(t, []string{"x0m0p0v1"}, xnames)
 		states = append(states, state)
 		if len(states) == 1 {
-			updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_On, pcsmodel.ManagementStateFilter_available, "")
-			updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
+			monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_On, pcsmodel.ManagementStateFilter_available, "")
+			monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
 		}
 		return nil
 	})
 
-	updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
-	require.NoError(t, flushPendingSmdPowerStates())
-	require.NoError(t, flushPendingSmdPowerStates())
-	require.NoError(t, flushPendingSmdPowerStates())
+	monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
 	require.Equal(t, []string{"off", "off"}, states)
 }
 
 func TestPendingSMDUpdateUsesLatestState(t *testing.T) {
+	t.Parallel()
 	var states []string
-	setupPendingSMDTest(t, func(xnames []string, state string) error {
+	monitor := setupPendingSMDTest(t, func(xnames []string, state string) error {
 		states = append(states, state)
 		return nil
 	})
 
-	updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
-	updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Undefined, pcsmodel.ManagementStateFilter_available, "")
-	require.NoError(t, flushPendingSmdPowerStates())
+	monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Off, pcsmodel.ManagementStateFilter_available, "")
+	monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_Undefined, pcsmodel.ManagementStateFilter_available, "")
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
 	require.Empty(t, states)
-	updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_On, pcsmodel.ManagementStateFilter_available, "")
-	require.NoError(t, flushPendingSmdPowerStates())
+	monitor.updateHWState("x0m0p0v1", pcsmodel.PowerStateFilter_On, pcsmodel.ManagementStateFilter_available, "")
+	require.NoError(t, monitor.flushPendingSmdPowerStates())
 	require.Equal(t, []string{"on"}, states)
 }

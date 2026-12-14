@@ -27,6 +27,7 @@
 package domain
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"strings"
@@ -36,11 +37,11 @@ import (
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
 	"github.com/Cray-HPE/hms-xname/xnametypes"
 	"github.com/google/uuid"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/hsm"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 	"github.com/openchami/power-control/v2/internal/storage"
 	"github.com/openchami/power-control/v2/internal/taskrun"
@@ -48,28 +49,26 @@ import (
 
 type Transitions_TS struct {
 	suite.Suite
-	hsmURL string
+	hsmURL  string
+	svc     *TransitionService
+	monitor *PowerStatusMonitor
 }
 
-// Sets up everything needed for running power capping domain functions such as
-// httptest servers, HSM/storage/trs packages, etc.
+// Sets up everything needed for running transition domain tests such as
+// HSM/storage/trs packages, etc.
 func (ts *Transitions_TS) SetupSuite() {
 	var (
-		Running           bool = true
-		svcClient         *hms_certs.HTTPClientPair
-		TLOC_rf, TLOC_svc taskrun.TrsAPI
-		serviceName       string = "PCS-domain-transitions-test"
-		DSP               storage.StorageProvider
-		HSM               hsm.HSMProvider
-		// StateManagerServer string
-		credStoreGlob credstore.CREDSTORE_GLOBALS
-		CS            credstore.CredStoreProvider
-		BaseTRSTask   taskrun.HttpTask
-		domainGlobals DOMAIN_GLOBALS
+		svcClient   *hms_certs.HTTPClientPair
+		tlocRF      taskrun.TrsAPI
+		serviceName string = "PCS-domain-transitions-test"
+		dsp         storage.StorageProvider
+		hsmProvider hsm.HSMProvider
+		cs          credstore.CredStoreProvider
+		baseTRSTask taskrun.HttpTask
 	)
 
-	logger.Init()
-	logger.Log.Error()
+	log := logrus.New()
+	log.SetLevel(logrus.ErrorLevel)
 
 	enableVault := false
 	if os.Getenv("VAULT_ENABLED") != "" {
@@ -77,71 +76,78 @@ func (ts *Transitions_TS) SetupSuite() {
 	}
 
 	if enableVault {
-		tcs := &credstore.VAULTv0{}
-		CS = tcs
 		vkp := os.Getenv("VAULT_KEYPATH")
 		if vkp == "" {
 			vkp = "hms-creds"
 		}
-		credStoreGlob.NewGlobals(logger.Log, &Running, 3600, vkp)
-		CS.Init(&credStoreGlob)
+		var err error
+		cs, err = credstore.NewVaultStore(context.Background(), credstore.VaultConfig{
+			Logger:            log,
+			CredCacheDuration: 3600,
+			VaultKeypath:      vkp,
+		})
+		ts.Require().NoError(err)
 	}
 
 	svcClient, _ = hms_certs.CreateRetryableHTTPClientPair("", 10, 10, 4)
 
-	BaseTRSTask.ServiceName = serviceName
-	BaseTRSTask.Timeout = 40 * time.Second
-	BaseTRSTask.Request, _ = http.NewRequest("GET", "", nil)
-	BaseTRSTask.Request.Header.Set("Content-Type", "application/json")
-	BaseTRSTask.Request.Header.Add("HMS-Service", BaseTRSTask.ServiceName)
+	baseTRSTask.ServiceName = serviceName
+	baseTRSTask.Timeout = 40 * time.Second
+	baseTRSTask.Request, _ = http.NewRequest("GET", "", nil)
+	baseTRSTask.Request.Header.Set("Content-Type", "application/json")
+	baseTRSTask.Request.Header.Add("HMS-Service", baseTRSTask.ServiceName)
 
 	workerSec := &taskrun.TRSHTTPLocal{}
-	workerSec.Logger = logger.Log
-	workerInsec := &taskrun.TRSHTTPLocal{}
-	workerInsec.Logger = logger.Log
-	TLOC_rf = workerSec
-	TLOC_svc = workerInsec
-	TLOC_rf.Init(serviceName, logger.Log)
-	TLOC_svc.Init(serviceName, logger.Log)
+	workerSec.Logger = log
+	tlocRF = workerSec
+	tlocRF.Init(serviceName, log)
 
-	tmpStorageImplementation := &storage.ETCDStorage{
-		Logger: logger.Log,
+	dsp = &storage.ETCDStorage{
+		Logger: log,
 	}
-	DSP = tmpStorageImplementation
-	DSP.Init(logger.Log)
+	dsp.Init(log)
 
-	HSM = &hsm.HSMv2{}
-
-	hsmGlob := hsm.HSM_GLOBALS{
+	ts.hsmURL = os.Getenv("SMS_SERVER")
+	smURL := ts.hsmURL
+	if smURL == "" {
+		smURL = "http://localhost"
+	}
+	hsmProvider, err := hsm.NewHSMv2(hsm.Config{
 		SvcName:       serviceName,
-		Logger:        logger.Log,
-		Running:       &Running,
+		Logger:        log,
 		LockEnabled:   true,
-		SMUrl:         os.Getenv("SMS_SERVER"),
+		SMUrl:         smURL,
 		SVCHttpClient: svcClient,
-	}
-	HSM.Init(&hsmGlob)
-	ts.hsmURL = hsmGlob.SMUrl
+	})
+	ts.Require().NoError(err)
 
-	domainGlobals.NewGlobals(&BaseTRSTask, TLOC_rf, TLOC_svc, nil, svcClient,
-		&Running, DSP, HSM, enableVault, CS,
-		20000, 1440, "transitions_test-pod")
-	Init(&domainGlobals)
+	svc, err := NewTransitionService(TransitionConfig{
+		BaseTRSTask:     baseTRSTask,
+		TaskRunner:      tlocRF,
+		Storage:         dsp,
+		HSM:             hsmProvider,
+		Credentials:     cs,
+		VaultEnabled:    enableVault,
+		MaxNumCompleted: 20000,
+		ExpireTimeMins:  1440,
+		PodName:         "transitions_test-pod",
+		Logger:          log,
+	})
+	ts.Require().NoError(err)
+	ts.svc = svc
 
-	// Calling PowerStatusMonitorInit() is required to initialize the
-	// globals it uses but we don't want the hardware monitor to run
-	// so we'll just immediatly stop it.
-	glogger = logger.Log
-	hsmHandle = domainGlobals.HSM
-	kvStore = domainGlobals.DSP
-	ccStore = domainGlobals.CS
-	tloc = domainGlobals.RFTloc
-	pmSampleInterval = 5 * time.Second
-	serviceRunning = domainGlobals.Running
-	vaultEnabled = domainGlobals.VaultEnabled
-
-	// Clear power-status internal state
-	hwStateMap = make(map[string]*componentPowerInfo)
+	monitor, err := NewPowerStatusMonitor(PowerStatusConfig{
+		Storage:        dsp,
+		HSM:            hsmProvider,
+		Credentials:    cs,
+		TaskRunner:     tlocRF,
+		VaultEnabled:   enableVault,
+		PodName:        "transitions_test-pod",
+		Logger:         log,
+		SampleInterval: 5 * time.Second,
+	})
+	ts.Require().NoError(err)
+	ts.monitor = monitor
 }
 
 func TestTransitionsTestSuite(t *testing.T) {
@@ -172,10 +178,10 @@ func (ts *Transitions_TS) TestDoTransition() {
 			{Xname: "bar"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	GLOB.DSP.StoreTransition(testTransition)
-	doTransition(testTransition.TransitionID)
-	resultsPb = GetTransition(testTransition.TransitionID)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	ts.svc.dsp.StoreTransition(testTransition)
+	ts.svc.doTransition(context.Background(), testTransition.TransitionID)
+	resultsPb = ts.svc.GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusCompleted, results.TransitionStatus,
 		"Test 1 failed with transition status, %s. Expected %s",
@@ -195,10 +201,10 @@ func (ts *Transitions_TS) TestDoTransition() {
 			{Xname: "x0c0s1"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	GLOB.DSP.StoreTransition(testTransition)
-	doTransition(testTransition.TransitionID)
-	resultsPb = GetTransition(testTransition.TransitionID)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	ts.svc.dsp.StoreTransition(testTransition)
+	ts.svc.doTransition(context.Background(), testTransition.TransitionID)
+	resultsPb = ts.svc.GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusCompleted, results.TransitionStatus,
 		"Test 2 failed with transition status, %s. Expected %s",
@@ -211,8 +217,8 @@ func (ts *Transitions_TS) TestDoTransition() {
 	// Gather power state data for the next tests
 	/////////
 	t.Logf("Gather power state data for the next tests")
-	updateComponentMap()
-	getHWStatesFromHW()
+	ts.monitor.updateComponentMap()
+	ts.monitor.getHWStatesFromHW()
 
 	/////////
 	// Test 3 - doTransition() Already correct state.
@@ -225,10 +231,10 @@ func (ts *Transitions_TS) TestDoTransition() {
 			{Xname: "x0c0s1"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	GLOB.DSP.StoreTransition(testTransition)
-	doTransition(testTransition.TransitionID)
-	resultsPb = GetTransition(testTransition.TransitionID)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	ts.svc.dsp.StoreTransition(testTransition)
+	ts.svc.doTransition(context.Background(), testTransition.TransitionID)
+	resultsPb = ts.svc.GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusCompleted, results.TransitionStatus,
 		"Test 3 failed with transition status, %s. Expected %s",
@@ -248,14 +254,14 @@ func (ts *Transitions_TS) TestDoTransition() {
 			{Xname: "x0c0s1"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	GLOB.DSP.StoreTransition(testTransition)
-	go doTransition(testTransition.TransitionID)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	ts.svc.dsp.StoreTransition(testTransition)
+	go ts.svc.doTransition(context.Background(), testTransition.TransitionID)
 	// Wait for completion
 	for i := 0; i < 60; i++ {
 		time.Sleep(5 * time.Second)
-		getHWStatesFromHW()
-		resultsPb = GetTransition(testTransition.TransitionID)
+		ts.monitor.getHWStatesFromHW()
+		resultsPb = ts.svc.GetTransition(testTransition.TransitionID)
 		results = resultsPb.Obj.(model.TransitionResp)
 		if results.TransitionStatus == model.TransitionStatusCompleted {
 			break
@@ -272,7 +278,7 @@ func (ts *Transitions_TS) TestDoTransition() {
 	// Update power state data for the next tests
 	/////////
 	t.Logf("Update power state data for the next tests")
-	getHWStatesFromHW()
+	ts.monitor.getHWStatesFromHW()
 
 	/////////
 	// Test 5 - doTransition() Restart Init task w/ 4 previously created incomplete tasks.
@@ -292,39 +298,39 @@ func (ts *Transitions_TS) TestDoTransition() {
 			{Xname: "x0c0s2"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
 	testTransition.Status = model.TransitionStatusInProgress
 	task := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task.Xname = "x0c0s1b0n0"
 	task.Operation = model.Operation_Off
 	task.State = model.TaskState_Waiting
 	testTransition.TaskIDs = append(testTransition.TaskIDs, task.TaskID)
-	GLOB.DSP.StoreTransitionTask(task)
+	ts.svc.dsp.StoreTransitionTask(task)
 	task = model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task.Xname = "x0c0s2b0n0"
 	task.Operation = model.Operation_Off
 	task.State = model.TaskState_Sending
 	testTransition.TaskIDs = append(testTransition.TaskIDs, task.TaskID)
-	GLOB.DSP.StoreTransitionTask(task)
+	ts.svc.dsp.StoreTransitionTask(task)
 	task = model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task.Xname = "x0c0s1"
 	task.Operation = model.Operation_Init
 	task.State = model.TaskState_GatherData
 	testTransition.TaskIDs = append(testTransition.TaskIDs, task.TaskID)
-	GLOB.DSP.StoreTransitionTask(task)
+	ts.svc.dsp.StoreTransitionTask(task)
 	task = model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task.Xname = "x0c0s2"
 	task.Operation = model.Operation_Init
 	task.State = model.TaskState_GatherData
 	testTransition.TaskIDs = append(testTransition.TaskIDs, task.TaskID)
-	GLOB.DSP.StoreTransitionTask(task)
-	GLOB.DSP.StoreTransition(testTransition)
-	go doTransition(testTransition.TransitionID)
+	ts.svc.dsp.StoreTransitionTask(task)
+	ts.svc.dsp.StoreTransition(testTransition)
+	go ts.svc.doTransition(context.Background(), testTransition.TransitionID)
 	// Wait for completion
 	for i := 0; i < 60; i++ {
 		time.Sleep(5 * time.Second)
-		getHWStatesFromHW()
-		resultsPb = GetTransition(testTransition.TransitionID)
+		ts.monitor.getHWStatesFromHW()
+		resultsPb = ts.svc.GetTransition(testTransition.TransitionID)
 		results = resultsPb.Obj.(model.TransitionResp)
 		if results.TransitionStatus == model.TransitionStatusCompleted {
 			break
@@ -353,7 +359,7 @@ func (ts *Transitions_TS) TestAbortTransitionID() {
 	/////////
 	t.Logf("Test 1 - AbortTransitionID() Does not exist.")
 	id := uuid.New()
-	resultsPb = AbortTransitionID(id)
+	resultsPb = ts.svc.AbortTransitionID(id)
 	ts.Assert().Equal(http.StatusNotFound, resultsPb.StatusCode,
 		"Test 1 failed with status code, %d. Expected %d",
 		resultsPb.StatusCode, http.StatusNotFound)
@@ -368,10 +374,10 @@ func (ts *Transitions_TS) TestAbortTransitionID() {
 			{Xname: "x0c0s1b0n0"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
 	testTransition.Status = model.TransitionStatusCompleted
-	GLOB.DSP.StoreTransition(testTransition)
-	resultsPb = AbortTransitionID(testTransition.TransitionID)
+	ts.svc.dsp.StoreTransition(testTransition)
+	resultsPb = ts.svc.AbortTransitionID(testTransition.TransitionID)
 	ts.Assert().Equal(http.StatusBadRequest, resultsPb.StatusCode,
 		"Test 2 failed with status code, %d. Expected %d",
 		resultsPb.StatusCode, http.StatusBadRequest)
@@ -386,13 +392,13 @@ func (ts *Transitions_TS) TestAbortTransitionID() {
 			{Xname: "x0c0s1b0n0"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	GLOB.DSP.StoreTransition(testTransition)
-	resultsPb = AbortTransitionID(testTransition.TransitionID)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	ts.svc.dsp.StoreTransition(testTransition)
+	resultsPb = ts.svc.AbortTransitionID(testTransition.TransitionID)
 	ts.Assert().Equal(http.StatusAccepted, resultsPb.StatusCode,
 		"Test 3 failed with status code, %d. Expected %d",
 		resultsPb.StatusCode, http.StatusAccepted)
-	resultsPb = GetTransition(testTransition.TransitionID)
+	resultsPb = ts.svc.GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusAbortSignaled, results.TransitionStatus,
 		"Test 3 failed with transition status, %s. Expected %s",
@@ -419,8 +425,8 @@ func (ts *Transitions_TS) TestCheckAbort() {
 			{Xname: "x0c0s1b0n0"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	resultsAbort, err = checkAbort(testTransition)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	resultsAbort, err = ts.svc.checkAbort(testTransition)
 	ts.Assert().Empty(err,
 		"Test 1 failed with error, %v. Expected %s",
 		err, "nil")
@@ -438,9 +444,9 @@ func (ts *Transitions_TS) TestCheckAbort() {
 			{Xname: "x0c0s1b0n0"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	GLOB.DSP.StoreTransition(testTransition)
-	resultsAbort, err = checkAbort(testTransition)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	ts.svc.dsp.StoreTransition(testTransition)
+	resultsAbort, err = ts.svc.checkAbort(testTransition)
 	ts.Assert().Empty(err,
 		"Test 2 failed with error, %v. Expected %s",
 		err, "nil")
@@ -453,8 +459,8 @@ func (ts *Transitions_TS) TestCheckAbort() {
 	/////////
 	t.Logf("Test 3 - checkAbort() Exists, w\\ abort.")
 	testTransition.Status = model.TransitionStatusAbortSignaled
-	GLOB.DSP.StoreTransition(testTransition)
-	resultsAbort, err = checkAbort(testTransition)
+	ts.svc.dsp.StoreTransition(testTransition)
+	resultsAbort, err = ts.svc.checkAbort(testTransition)
 	ts.Assert().Empty(err,
 		"Test 3 failed with error, %v. Expected %s",
 		err, "nil")
@@ -486,34 +492,34 @@ func (ts *Transitions_TS) TestDoAbort() {
 			{Xname: "x0c0s2"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
 	task1 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task1.Xname = "x0c0s1b0n0"
 	task1.Status = model.TransitionTaskStatusNew
-	GLOB.DSP.StoreTransitionTask(task1)
+	ts.svc.dsp.StoreTransitionTask(task1)
 	task2 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task2.Xname = "x0c0s2b0n0"
 	task2.Status = model.TransitionTaskStatusInProgress
-	GLOB.DSP.StoreTransitionTask(task2)
+	ts.svc.dsp.StoreTransitionTask(task2)
 	task3 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task3.Xname = "x0c0s1"
 	task3.Status = model.TransitionTaskStatusFailed
 	task3.Error = "My Error"
 	task3.StatusDesc = "My description"
-	GLOB.DSP.StoreTransitionTask(task3)
+	ts.svc.dsp.StoreTransitionTask(task3)
 	task4 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task4.Xname = "x0c0s2"
 	task4.Status = model.TransitionTaskStatusSucceeded
-	GLOB.DSP.StoreTransitionTask(task4)
+	ts.svc.dsp.StoreTransitionTask(task4)
 	testXnameMap := map[string]*TransitionComponent{
 		"x0c0s1b0n0": {Task: &task1},
 		"x0c0s2b0n0": {Task: &task2},
 		"x0c0s1":     {Task: &task3},
 		"x0c0s2":     {Task: &task4},
 	}
-	doAbort(testTransition, testXnameMap)
+	ts.svc.doAbort(testTransition, testXnameMap)
 
-	resultsPb = GetTransition(testTransition.TransitionID)
+	resultsPb = ts.svc.GetTransition(testTransition.TransitionID)
 	results = resultsPb.Obj.(model.TransitionResp)
 	ts.Assert().Equal(model.TransitionStatusAborted, results.TransitionStatus,
 		"Test 1 failed with transition status, %s. Expected %s",
@@ -552,11 +558,11 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 			{Xname: "x0c0s2"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
-	GLOB.DSP.StoreTransition(testTransition)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
+	ts.svc.dsp.StoreTransition(testTransition)
 	xnames := []string{"x0c0s1b0n0", "x0c0s2b0n0", "x0c0s1", "x0c0s2"}
-	pStates, _, _ := getPowerStateHierarchy(xnames)
-	hsmData, _ := GLOB.HSM.FillHSMData(xnames)
+	pStates, _, _ := ts.svc.getPowerStateHierarchy(xnames)
+	hsmData, _ := ts.svc.hsm.FillHSMData(xnames)
 	task1 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task1.Xname = "x0c0s1b0n0"
 	pState1 := pStates["x0c0s1b0n0"]
@@ -565,7 +571,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s1b0n0"].AllowableActions {
 		actions1[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task1)
+	ts.svc.dsp.StoreTransitionTask(task1)
 	task2 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task2.Xname = "x0c0s2b0n0"
 	pState2 := pStates["x0c0s2b0n0"]
@@ -574,7 +580,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s2b0n0"].AllowableActions {
 		actions2[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task2)
+	ts.svc.dsp.StoreTransitionTask(task2)
 	task3 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task3.Xname = "x0c0s1"
 	pState3 := pStates["x0c0s1"]
@@ -583,7 +589,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s1"].AllowableActions {
 		actions3[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task3)
+	ts.svc.dsp.StoreTransitionTask(task3)
 	task4 := model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task4.Xname = "x0c0s2"
 	pState4 := pStates["x0c0s2"]
@@ -592,7 +598,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s2"].AllowableActions {
 		actions4[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task4)
+	ts.svc.dsp.StoreTransitionTask(task4)
 
 	testXnameMap = map[string]*TransitionComponent{
 		"x0c0s1b0n0": {
@@ -621,7 +627,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 		},
 	}
 
-	resultsSeq, _ = sequenceComponents(testTransition.Operation, testXnameMap)
+	resultsSeq, _ = ts.svc.sequenceComponents(testTransition.Operation, testXnameMap)
 	ts.Assert().Equal(0, len(resultsSeq["on"]),
 		"Test 1 failed with sequence map 'on' len, %d. Expected %d",
 		len(resultsSeq["on"]), 0)
@@ -659,12 +665,12 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 			{Xname: "x0c0s2"},
 		},
 	}
-	testTransition, _ = model.ToTransition(testParams, GLOB.ExpireTimeMins)
+	testTransition, _ = model.ToTransition(testParams, ts.svc.expireTimeMins)
 	testTransition.Status = model.TransitionStatusInProgress
-	GLOB.DSP.StoreTransition(testTransition)
+	ts.svc.dsp.StoreTransition(testTransition)
 	xnames = []string{"x0c0s1b0n0", "x0c0s2b0n0", "x0c0s1", "x0c0s2"}
-	pStates, _, _ = getPowerStateHierarchy(xnames)
-	hsmData, _ = GLOB.HSM.FillHSMData(xnames)
+	pStates, _, _ = ts.svc.getPowerStateHierarchy(xnames)
+	hsmData, _ = ts.svc.hsm.FillHSMData(xnames)
 	task1 = model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task1.Xname = "x0c0s1b0n0"
 	task1.Status = model.TransitionTaskStatusInProgress
@@ -676,7 +682,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s1b0n0"].AllowableActions {
 		actions1[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task1)
+	ts.svc.dsp.StoreTransitionTask(task1)
 	task2 = model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task2.Xname = "x0c0s2b0n0"
 	task2.Operation = model.Operation_Off
@@ -687,7 +693,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s2b0n0"].AllowableActions {
 		actions2[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task2)
+	ts.svc.dsp.StoreTransitionTask(task2)
 	task3 = model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task3.Xname = "x0c0s1"
 	task3.Operation = model.Operation_Init
@@ -698,7 +704,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s1"].AllowableActions {
 		actions3[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task3)
+	ts.svc.dsp.StoreTransitionTask(task3)
 	task4 = model.NewTransitionTask(testTransition.TransitionID, testTransition.Operation)
 	task4.Xname = "x0c0s2"
 	task4.Operation = model.Operation_Init
@@ -709,7 +715,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 	for _, action := range hsmData["x0c0s2"].AllowableActions {
 		actions4[strings.ToLower(action)] = action
 	}
-	GLOB.DSP.StoreTransitionTask(task4)
+	ts.svc.dsp.StoreTransitionTask(task4)
 
 	testXnameMap = map[string]*TransitionComponent{
 		"x0c0s1b0n0": {
@@ -738,7 +744,7 @@ func (ts *Transitions_TS) TestSequenceComponents() {
 		},
 	}
 
-	resultsSeq, _ = sequenceComponents(testTransition.Operation, testXnameMap)
+	resultsSeq, _ = ts.svc.sequenceComponents(testTransition.Operation, testXnameMap)
 	ts.Assert().Equal(2, len(resultsSeq["on"]),
 		"Test 2 failed with sequence map 'on' len, %d. Expected %d",
 		len(resultsSeq["on"]), 2)
@@ -788,9 +794,9 @@ func (ts *Transitions_TS) TestGetPowerSupplies() {
 		ManagementState: model.ManagementStateFilter_available.String(),
 		LastUpdated:     time.Now(),
 	}
-	GLOB.DSP.StorePowerStatus(connectorPowerStatus)
+	ts.svc.dsp.StorePowerStatus(connectorPowerStatus)
 
-	results = getPowerSupplies(&testParams)
+	results = ts.svc.getPowerSupplies(&testParams)
 
 	ts.Assert().Equal(2, len(results),
 		"Test 1 failed with powerSupply array len, %d. Expected %d",
@@ -823,9 +829,9 @@ func (ts *Transitions_TS) TestGetPowerSupplies() {
 		ManagementState: model.ManagementStateFilter_available.String(),
 		LastUpdated:     time.Now(),
 	}
-	GLOB.DSP.StorePowerStatus(connectorPowerStatus)
+	ts.svc.dsp.StorePowerStatus(connectorPowerStatus)
 
-	results = getPowerSupplies(&testParams)
+	results = ts.svc.getPowerSupplies(&testParams)
 
 	ts.Assert().Equal(2, len(results),
 		"Test 1 failed with powerSupply array len, %d. Expected %d",
@@ -849,7 +855,7 @@ func (ts *Transitions_TS) TestGetPowerSupplies() {
 	t.Logf("Test 3 - getPowerSupplies() - No power supplies")
 	testParams = hsm.HsmData{}
 
-	results = getPowerSupplies(&testParams)
+	results = ts.svc.getPowerSupplies(&testParams)
 
 	ts.Assert().Equal(0, len(results),
 		"Test 1 failed with powerSupply array len, %d. Expected %d",
@@ -906,7 +912,7 @@ func (ts *Transitions_TS) TestFailDependentComps() {
 		},
 	}
 
-	failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
+	ts.svc.failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
 
 	ts.Assert().Equal(model.TransitionTaskStatusFailed, task2.Status,
 		"Test 1 failed with computeModule Task.Status, %s. Expected %s",
@@ -958,7 +964,7 @@ func (ts *Transitions_TS) TestFailDependentComps() {
 		},
 	}
 
-	failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
+	ts.svc.failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
 
 	ts.Assert().Equal(model.TransitionTaskStatusFailed, task2.Status,
 		"Test 1 failed with computeModule Task.Status, %s. Expected %s",
@@ -997,7 +1003,7 @@ func (ts *Transitions_TS) TestFailDependentComps() {
 		},
 	}
 
-	failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
+	ts.svc.failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
 
 	ts.Assert().Equal(model.TransitionTaskStatusFailed, task2.Status,
 		"Test 1 failed with computeModule Task.Status, %s. Expected %s",
@@ -1055,7 +1061,7 @@ func (ts *Transitions_TS) TestFailDependentComps() {
 		},
 	}
 
-	failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
+	ts.svc.failDependentComps(testXnameMap, "gracefulshutdown", nodeXname, "Test Error")
 
 	ts.Assert().Equal(model.TransitionTaskStatusFailed, task2.Status,
 		"Test 1 failed with computeModule Task.Status, %s. Expected %s",

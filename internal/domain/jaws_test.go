@@ -8,10 +8,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 
-	"github.com/openchami/power-control/v2/internal/logger"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 )
 
@@ -84,37 +82,28 @@ func TestJawsLoadMarksOutletsUnavailableOnPollFailure(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			setupPendingSMDTest(t, func([]string, string) error { return nil })
+			t.Parallel()
+			monitor := setupPendingSMDTest(t, func([]string, string) error { return nil })
 
-			previousLogger := logger.Log
-			logger.Log = logrus.New()
-			t.Cleanup(func() { logger.Log = previousLogger })
-
-			client := jawsHTTPClient()
-			previousTransport := client.HTTPClient.Transport
-			previousCheckRetry := client.CheckRetry
+			client := monitor.jawsHTTPClient()
 			client.HTTPClient.Transport = refreshTransport(tt.roundTrip)
 			client.CheckRetry = func(context.Context, *http.Response, error) (bool, error) {
 				return false, nil
 			}
-			t.Cleanup(func() {
-				client.HTTPClient.Transport = previousTransport
-				client.CheckRetry = previousCheckRetry
-			})
 
 			otherOutlet := "x0m1p0v1"
-			hwStateMap[otherOutlet] = &componentPowerInfo{
+			monitor.hwStateMap[otherOutlet] = &componentPowerInfo{
 				PSComp: pcsmodel.PowerStatusComponent{
 					XName: otherOutlet, PowerState: "on", ManagementState: "available",
 				},
 			}
 
-			JawsLoad("x0m0", "pdu.example", "", "")
+			monitor.JawsLoad("x0m0", "pdu.example", "", "")
 
-			require.Equal(t, "undefined", hwStateMap["x0m0p0v1"].PSComp.PowerState)
-			require.Equal(t, "unavailable", hwStateMap["x0m0p0v1"].PSComp.ManagementState)
-			require.Equal(t, "on", hwStateMap[otherOutlet].PSComp.PowerState)
-			require.Equal(t, "available", hwStateMap[otherOutlet].PSComp.ManagementState)
+			require.Equal(t, "undefined", monitor.hwStateMap["x0m0p0v1"].PSComp.PowerState)
+			require.Equal(t, "unavailable", monitor.hwStateMap["x0m0p0v1"].PSComp.ManagementState)
+			require.Equal(t, "on", monitor.hwStateMap[otherOutlet].PSComp.PowerState)
+			require.Equal(t, "available", monitor.hwStateMap[otherOutlet].PSComp.ManagementState)
 		})
 	}
 }

@@ -23,170 +23,88 @@
 package api
 
 import (
-	"reflect"
-	"strings"
-
+	"errors"
 	"net/http"
 
 	base "github.com/Cray-HPE/hms-base/v2"
+	"github.com/sirupsen/logrus"
 
 	"github.com/openchami/power-control/v2/internal/domain"
-	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/model"
 )
 
-type healthRsp struct {
-	KvStore      string `json:"KvStore"`
-	StateManager string `json:"StateManager"`
-	Vault        string `json:"Vault"`
-	TaskRunner   string `json:"TaskRunner"`
+type HealthService interface {
+	IsReady() bool
+	Health() domain.HealthStatus
 }
 
-// The API layer is responsible for Json Unmarshaling and Marshaling,
-// creating the correct parameter types, validating the parameters by schema
-// and calling the domain layer.
+// HealthHandler serves liveness, readiness, and health endpoints.
+type HealthHandler struct {
+	service HealthService
+	logger  logrus.Ext1FieldLogger
+}
 
-// Returns the microservice liveness indicator.  Any response means we're live.
-func GetLiveness(w http.ResponseWriter, req *http.Request) {
+// NewHealthHandler constructs a HealthHandler. Callers must pass a
+// non-nil service implementation (not a typed nil pointer).
+func NewHealthHandler(service HealthService, logger logrus.Ext1FieldLogger) (*HealthHandler, error) {
+	if service == nil {
+		return nil, errors.New("must supply valid health service")
+	}
+	if logger == nil {
+		return nil, errors.New("must supply valid logger")
+	}
+	return &HealthHandler{
+		service: service,
+		logger:  logger,
+	}, nil
+}
+
+func (h *HealthHandler) Routes() Routes {
+	return Routes{
+		{
+			Name:        "GetLiveness",
+			Method:      http.MethodGet,
+			Pattern:     "/liveness",
+			HandlerFunc: h.GetLiveness,
+		},
+		{
+			Name:        "GetReadiness",
+			Method:      http.MethodGet,
+			Pattern:     "/readiness",
+			HandlerFunc: h.GetReadiness,
+		},
+		{
+			Name:        "GetHealth",
+			Method:      http.MethodGet,
+			Pattern:     "/health",
+			HandlerFunc: h.GetHealth,
+		},
+	}
+}
+
+// GetLiveness returns the microservice liveness indicator. Any response means we're live.
+func (h *HealthHandler) GetLiveness(w http.ResponseWriter, req *http.Request) {
 	base.DrainAndCloseRequestBody(req)
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Readiness - Returns the microservice readiness indicator
-func GetReadiness(w http.ResponseWriter, req *http.Request) {
-	var err error
-
+// GetReadiness returns the microservice readiness indicator.
+func (h *HealthHandler) GetReadiness(w http.ResponseWriter, req *http.Request) {
 	base.DrainAndCloseRequestBody(req)
 
-	fname := "GetReadiness"
-	glb := *domain.GLOB
-	ready := true
-
-	//Check KVStore and dist locks
-
-	err = glb.DSP.Ping()
-	if err != nil {
-		logger.Log.Errorf("%s: Ping() failed to storage provider.", fname)
-		ready = false
-	}
-
-	//Check HSM
-
-	err = glb.HSM.Ping()
-	if err != nil {
-		logger.Log.Errorf("%s: Ping() failed to HSM.", fname)
-		ready = false
-	}
-
-	//Check Vault
-
-	if glb.VaultEnabled {
-		if !glb.CS.IsReady() {
-			logger.Log.Errorf("%s: Cred store is not ready.", fname)
-			ready = false
-		}
-	}
-
-	//Check TRS
-
-	alive, terr := glb.RFTloc.Alive()
-	if !alive || (terr != nil) {
-		logger.Log.Infof("%s: TRS not alive, err: %v", fname, err)
-		ready = false
-	}
-
-	if ready {
+	if h.service.IsReady() {
 		w.WriteHeader(http.StatusNoContent)
 	} else {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 }
 
-// GetHealth - Returns various health information
-func GetHealth(w http.ResponseWriter, req *http.Request) {
-	var err error
-	var rspData healthRsp
-
-	connected := "connected"
-	unconnected := "not connected"
-	responsive := "responsive"
-	unresponsive := "not responsive"
-	localmode := "local mode"
-	remotemode := "remote mode"
-	sep := ", "
-
-	glb := *domain.GLOB
-
+// GetHealth returns various health information.
+func (h *HealthHandler) GetHealth(w http.ResponseWriter, req *http.Request) {
 	base.DrainAndCloseRequestBody(req)
 
-	//Check KVStore
-
-	if glb.DSP == nil {
-		rspData.KvStore = unconnected
-	} else {
-		err = glb.DSP.Ping()
-		if err == nil {
-			rspData.KvStore = connected + sep + responsive
-		} else {
-			rspData.KvStore = connected + sep + unresponsive
-		}
-	}
-
-	//Check HSM
-
-	if glb.HSM == nil {
-		rspData.StateManager = unconnected
-	} else {
-		err = glb.HSM.Ping()
-		if err == nil {
-			rspData.StateManager = connected + sep + responsive
-		} else {
-			rspData.StateManager = connected + sep + unresponsive
-		}
-	}
-
-	//Check Vault
-
-	if glb.VaultEnabled {
-		if glb.CS == nil {
-			rspData.Vault = unconnected
-		} else {
-			if glb.CS.IsReady() {
-				rspData.Vault = connected + sep + responsive
-			} else {
-				rspData.Vault = connected + sep + unresponsive
-			}
-		}
-	} else {
-		rspData.Vault = "disabled"
-	}
-
-	//Check TRS
-
-	if glb.RFTloc == nil {
-		rspData.TaskRunner = unconnected
-	} else {
-		alive, terr := glb.RFTloc.Alive()
-		if terr != nil {
-			rspData.TaskRunner = unconnected + sep + unresponsive
-		} else {
-			if !alive {
-				rspData.TaskRunner = connected + sep + unresponsive
-			} else {
-				rspData.TaskRunner = connected + sep + responsive
-			}
-		}
-
-		ktype := reflect.TypeOf(glb.RFTloc).String()
-		ktypeTL := strings.ToLower(ktype)
-		if strings.Contains(ktypeTL, "local") {
-			rspData.TaskRunner = rspData.TaskRunner + sep + localmode
-		} else {
-			rspData.TaskRunner = rspData.TaskRunner + sep + remotemode
-		}
-	}
-
+	rspData := h.service.Health()
 	pb := model.Passback{StatusCode: http.StatusOK, Obj: rspData}
-	WriteHeaders(w, pb)
+	writeHeaders(w, pb, h.logger)
 }

@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
-	reservation "github.com/openchami/smd/v2/pkg/service-reservations"
 	"github.com/openchami/tokensmith/pkg/tokenservice"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
@@ -221,19 +220,18 @@ func TestHTTPClientsSMDAuthentication(t *testing.T) {
 				})
 			}
 			_, smdClient, _ := newTestHTTPClients(t, tc.caURI, source)
-			h := &hsm.HSMv2{}
-			require.NoError(t, h.Init(&hsm.HSM_GLOBALS{
+			h, err := hsm.NewHSMv2(hsm.Config{
 				SvcName: "test", Logger: logrus.New(), LockEnabled: true,
 				SMUrl: smd.URL, SVCHttpClient: smdClient,
-			}))
+			})
+			require.NoError(t, err)
 			t.Run("SMD request", func(t *testing.T) {
 				require.NoError(t, h.Ping())
 			})
 			t.Run("reservation", func(t *testing.T) {
-				keys := []reservation.Key{{ID: "x0c0s0b0n0", Key: "deputy"}}
-				result, err := h.HSMGlobals.Reservation.ValidateDeputyKeys(keys)
-				require.NoError(t, err, "reservations must use the configured authenticated client")
-				require.Len(t, result.Success, 1)
+				comps := []hsm.ReservationData{{XName: "x0c0s0b0n0", DeputyKey: "deputy"}}
+				require.NoError(t, h.CheckDeputyKeys(comps), "reservations must use the configured authenticated client")
+				require.NoError(t, comps[0].Error)
 			})
 		})
 	}

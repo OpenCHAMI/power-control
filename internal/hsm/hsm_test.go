@@ -50,24 +50,28 @@ var glogger = logrus.New()
 func (suite *Models_TS) TestInit() {
 	svcClient, err := hms_certs.CreateRetryableHTTPClientPair("", 10, 10, 4)
 	suite.Assert().Equal(nil, err, "ERROR creating retryable client pair: %v", err)
-	glb := HSM_GLOBALS{SvcName: "HSMLayerTest", Logger: glogger,
+	cfg := Config{SvcName: "HSMLayerTest", Logger: glogger,
 		LockEnabled: false, SMUrl: "http://blah/blah",
 		SVCHttpClient: svcClient}
-	HSM := &HSMv2{}
-	err = HSM.Init(&glb)
-	suite.Assert().Equal(err, nil, "ERROR calling Init(): %v", err)
+	_, err = NewHSMv2(cfg)
+	suite.Assert().Equal(err, nil, "ERROR calling NewHSMv2(): %v", err)
 
 	//Try error stuff
 
-	glb2 := glb
-	glb2.SMUrl = ""
-	err = HSM.Init(&glb2)
-	suite.Assert().NotEqual(err, nil, "ERROR Init(1) should have failed, did not.")
+	cfg2 := cfg
+	cfg2.SMUrl = ""
+	_, err = NewHSMv2(cfg2)
+	suite.Assert().NotEqual(err, nil, "ERROR NewHSMv2(1) should have failed, did not.")
 
-	glb2 = glb
-	glb2.SVCHttpClient = nil
-	err = HSM.Init(&glb2)
-	suite.Assert().NotEqual(err, nil, "ERROR Init(2) should have failed, did not.")
+	cfg2 = cfg
+	cfg2.SVCHttpClient = nil
+	_, err = NewHSMv2(cfg2)
+	suite.Assert().NotEqual(err, nil, "ERROR NewHSMv2(2) should have failed, did not.")
+
+	cfg2 = cfg
+	cfg2.Logger = nil
+	_, err = NewHSMv2(cfg2)
+	suite.Assert().NotEqual(err, nil, "ERROR NewHSMv2(3) should have failed, did not.")
 }
 
 func getSMURL() string {
@@ -85,12 +89,11 @@ func (suite *Models_TS) TestPing() {
 		t.Logf("INFO: No SM URL specified, nothing to do.")
 		return
 	}
-	glb := HSM_GLOBALS{SvcName: "HSMLayerTest", Logger: glogger,
+	cfg := Config{SvcName: "HSMLayerTest", Logger: glogger,
 		LockEnabled: false, SMUrl: smURL,
 		SVCHttpClient: svcClient}
-	HSM := &HSMv2{}
-	err = HSM.Init(&glb)
-	suite.Assert().Equal(err, nil, "ERROR calling Init(): %v", err)
+	HSM, err := NewHSMv2(cfg)
+	suite.Assert().Equal(err, nil, "ERROR calling NewHSMv2(): %v", err)
 
 	err = HSM.Ping()
 	suite.Assert().Equal(err, nil, "Ping() failed: %v", err)
@@ -179,7 +182,7 @@ func TestReserveComponentsLockDisabled(t *testing.T) {
 		{XName: "x0c0s0b0n0"},
 		{XName: "x0c0s0b0n1"},
 	}
-	client := &HSMv2{HSMGlobals: HSM_GLOBALS{LockEnabled: false}}
+	client := &HSMv2{lockEnabled: false}
 	got, err := client.ReserveComponents(components)
 	if err != nil {
 		t.Fatalf("ReserveComponents() error: %v", err)
@@ -233,12 +236,11 @@ func (suite *Models_TS) TestReserveComponents() {
 	suite.Assert().Equal(err, nil, "ERROR creating retryable client pair: %v", err)
 
 	glogger.SetLevel(logrus.TraceLevel)
-	glb := HSM_GLOBALS{SvcName: "HSMLayerTest", Logger: glogger,
+	cfg := Config{SvcName: "HSMLayerTest", Logger: glogger,
 		LockEnabled: true, SMUrl: smURL,
 		SVCHttpClient: svcClient}
-	HSM := &HSMv2{}
-	err = HSM.Init(&glb)
-	suite.Assert().Equal(err, nil, "ERROR calling Init(): %v", err)
+	HSM, err := NewHSMv2(cfg)
+	suite.Assert().Equal(err, nil, "ERROR calling NewHSMv2(): %v", err)
 
 	unlockedList, rerr := HSM.ReserveComponents(keyList)
 	suite.Assert().Equal(rerr, nil, "ReserveComponents() failed: %v", rerr)
@@ -302,12 +304,11 @@ func (suite *Models_TS) TestFillHSMData() {
 	svcClient, err := hms_certs.CreateRetryableHTTPClientPair("", 10, 10, 4)
 	suite.Assert().Equal(err, nil, "ERROR creating retryable client pair: %v", err)
 
-	glb := HSM_GLOBALS{SvcName: "HSMLayerTest", Logger: glogger,
+	cfg := Config{SvcName: "HSMLayerTest", Logger: glogger,
 		LockEnabled: true, SMUrl: smURL,
 		SVCHttpClient: svcClient, MaxComponentQuery: 1}
-	HSM := &HSMv2{}
-	err = HSM.Init(&glb)
-	suite.Assert().Equal(err, nil, "ERROR calling Init(): %v", err)
+	HSM, err := NewHSMv2(cfg)
+	suite.Assert().Equal(err, nil, "ERROR calling NewHSMv2(): %v", err)
 
 	compMap, err := HSM.FillHSMData(compList)
 	suite.Assert().Equal(err, nil, "ERROR FillHSMData(): %v", err)
