@@ -57,14 +57,13 @@ func writeTestCABundle(t *testing.T, chain string) string {
 	return path
 }
 
-func newTestHTTPClients(t *testing.T, caURI string, tokenSource oauth2.TokenSource) (*hms_certs.HTTPClientPair, *hms_certs.HTTPClientPair, *taskrun.TRSHTTPLocal) {
+func newTestHTTPClients(t *testing.T, caURI string, tokenSource oauth2.TokenSource) (*hms_certs.HTTPClientPair, *taskrun.TRSHTTPLocal) {
 	t.Helper()
 	tloc := &taskrun.TRSHTTPLocal{Logger: logrus.New()}
-	rfClient, smdClient, err := initHTTPClients(caURI, tloc, tokenSource)
+	smdClient, err := initHTTPClients(caURI, tloc, tokenSource)
 	require.NoError(t, err)
-	t.Cleanup(rfClient.CloseIdleConnections)
 	t.Cleanup(smdClient.CloseIdleConnections)
-	return rfClient, smdClient, tloc
+	return smdClient, tloc
 }
 
 func TestHTTPClientsTRSTrust(t *testing.T) {
@@ -80,7 +79,7 @@ func TestHTTPClientsTRSTrust(t *testing.T) {
 				chain = hms_certs.NewlineToTuple(chain)
 			}
 			path := writeTestCABundle(t, chain)
-			_, _, tloc := newTestHTTPClients(t, path, nil)
+			_, tloc := newTestHTTPClients(t, path, nil)
 			require.NotNil(t, tloc.CACertPool)
 			_, err := trusted.Certificate().Verify(x509.VerifyOptions{Roots: tloc.CACertPool})
 			require.NoError(t, err, "TRS must trust the loaded CA before workers start")
@@ -94,23 +93,20 @@ func TestHTTPClientsTrust(t *testing.T) {
 	untrusted := newTLSTestServer(t, handler)
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: trusted.Certificate().Raw})
 	path := writeTestCABundle(t, string(caPEM))
-	rfClient, smdClient, _ := newTestHTTPClients(t, path, nil)
+	smdClient, _ := newTestHTTPClients(t, path, nil)
 	testCases := []struct {
 		name    string
-		client  *hms_certs.HTTPClientPair
 		url     string
 		wantErr bool
 	}{
-		{"SMD trusted", smdClient, trusted.URL, false},
-		{"SMD untrusted", smdClient, untrusted.URL, true},
-		{"Redfish trusted", rfClient, trusted.URL, false},
-		{"Redfish fallback", rfClient, untrusted.URL, false},
+		{"trusted", trusted.URL, false},
+		{"untrusted", untrusted.URL, true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			req, err := http.NewRequest(http.MethodGet, tc.url, nil)
 			require.NoError(t, err)
-			rsp, err := tc.client.Do(req)
+			rsp, err := smdClient.Do(req)
 			if rsp != nil {
 				defer rsp.Body.Close()
 			}
@@ -129,7 +125,7 @@ func TestHTTPClientsKeepStartupTrust(t *testing.T) {
 	trusted := newTLSTestServer(t, handler)
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: trusted.Certificate().Raw})
 	path := writeTestCABundle(t, string(caPEM))
-	_, smdClient, _ := newTestHTTPClients(t, path, nil)
+	smdClient, _ := newTestHTTPClients(t, path, nil)
 
 	// Trust is fixed at startup, even if the source bundle changes.
 	require.NoError(t, os.WriteFile(path, []byte("invalid replacement"), 0600))
@@ -157,9 +153,8 @@ func TestHTTPClientsRejectInvalidCA(t *testing.T) {
 				require.NoError(t, os.WriteFile(path, []byte(tc.contents), 0600))
 			}
 			tloc := &taskrun.TRSHTTPLocal{Logger: logrus.New()}
-			rfClient, smdClient, err := initHTTPClients(path, tloc, nil)
+			smdClient, err := initHTTPClients(path, tloc, nil)
 			require.ErrorContains(t, err, "PCS_CA_URI")
-			require.Nil(t, rfClient)
 			require.Nil(t, smdClient)
 		})
 	}
@@ -219,7 +214,7 @@ func TestHTTPClientsSMDAuthentication(t *testing.T) {
 					TokenURL: tokens.URL, ClientID: "pcs", ClientSecret: "secret",
 				})
 			}
-			_, smdClient, _ := newTestHTTPClients(t, tc.caURI, source)
+			smdClient, _ := newTestHTTPClients(t, tc.caURI, source)
 			h, err := hsm.NewHSMv2(hsm.Config{
 				SvcName: "test", Logger: logrus.New(), LockEnabled: true,
 				SMUrl: smd.URL, SVCHttpClient: smdClient,
