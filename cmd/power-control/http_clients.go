@@ -7,14 +7,16 @@ import (
 	"net/http"
 
 	"github.com/Cray-HPE/hms-certs/pkg/hms_certs"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/oauth2"
 
+	"github.com/openchami/power-control/v2/internal/logger"
 	"github.com/openchami/power-control/v2/internal/taskrun"
 )
 
 // initHTTPClients loads trust once, before clients are shared with workers or
 // reservations. Certificate changes require a restart.
-func initHTTPClients(caURI string, rfTloc taskrun.TrsAPI, tokenSource oauth2.TokenSource) (*hms_certs.HTTPClientPair, *hms_certs.HTTPClientPair, error) {
+func initHTTPClients(caURI string, rfTloc taskrun.TrsAPI, tokenSource oauth2.TokenSource, log logrus.FieldLogger) (*hms_certs.HTTPClientPair, *hms_certs.HTTPClientPair, error) {
 	var roots *x509.CertPool
 	if caURI != "" {
 		chain, err := hms_certs.FetchCAChain(caURI)
@@ -34,11 +36,11 @@ func initHTTPClients(caURI string, rfTloc taskrun.TrsAPI, tokenSource oauth2.Tok
 		}
 	}
 
-	rfClient, err := newHTTPClientPair(roots, true)
+	rfClient, err := newHTTPClientPair(roots, true, log)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create Redfish HTTP client: %w", err)
 	}
-	smdClient, err := newHTTPClientPair(roots, false)
+	smdClient, err := newHTTPClientPair(roots, false, log)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create SMD HTTP client: %w", err)
 	}
@@ -53,11 +55,14 @@ func initHTTPClients(caURI string, rfTloc taskrun.TrsAPI, tokenSource oauth2.Tok
 	return rfClient, smdClient, nil
 }
 
-func newHTTPClientPair(roots *x509.CertPool, allowInsecure bool) (*hms_certs.HTTPClientPair, error) {
+func newHTTPClientPair(roots *x509.CertPool, allowInsecure bool, log logrus.FieldLogger) (*hms_certs.HTTPClientPair, error) {
 	client, err := hms_certs.CreateRetryableInsecureHTTPClient(dfltMaxHTTPTimeout, dfltMaxHTTPRetries, dfltMaxHTTPBackoff)
 	if err != nil {
 		return nil, err
 	}
+	// hms-certs leaves retryablehttp's default unleveled logger in place,
+	// which prints every request URL regardless of LOG_LEVEL.
+	client.Logger = logger.NewRetryableHTTPLogger(log)
 	if roots != nil {
 		client.HTTPClient.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
 	}
@@ -69,6 +74,7 @@ func newHTTPClientPair(roots *x509.CertPool, allowInsecure bool) (*hms_certs.HTT
 		if err != nil {
 			return nil, err
 		}
+		pair.InsecureClient.Logger = logger.NewRetryableHTTPLogger(log)
 	}
 	return pair, nil
 }

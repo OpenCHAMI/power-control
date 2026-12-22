@@ -39,6 +39,7 @@ import (
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/sirupsen/logrus"
 
+	"github.com/openchami/power-control/v2/internal/logger"
 	pcsmodel "github.com/openchami/power-control/v2/internal/model"
 )
 
@@ -143,6 +144,7 @@ func (m *PowerStatusMonitor) jawsHTTPClient() *retryablehttp.Client {
 		}
 		m.jawsClient = retryablehttp.NewClient()
 		m.jawsClient.HTTPClient.Transport = transport
+		m.jawsClient.Logger = logger.NewRetryableHTTPLogger(m.logger)
 	})
 	return m.jawsClient
 }

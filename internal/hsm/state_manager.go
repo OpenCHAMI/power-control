@@ -39,6 +39,8 @@ import (
 	reservation "github.com/openchami/smd/v2/pkg/service-reservations"
 	"github.com/openchami/smd/v2/pkg/sm"
 	"github.com/sirupsen/logrus"
+
+	"github.com/openchami/power-control/v2/internal/logger"
 )
 
 const (
@@ -398,11 +400,15 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 		smurl := b.smURL + hsmInventoryComponentEndpointPath +
 			"?" + strings.TrimLeft(urlSuffix, "&")
 
+		// The URL can list thousands of xnames, so keep it out of error messages.
+		// Request errors embed it too, so they are truncated as well.
+		logURL := logger.Truncate(smurl)
+
 		//Make the HSM call
 		req, err := http.NewRequest(http.MethodGet, smurl, nil)
 		if err != nil {
 			return fmt.Errorf("ERROR creating HTTP request for '%s': %v",
-				smurl, err)
+				logURL, logger.Truncate(err.Error()))
 		}
 
 		reqContext, reqCtxCancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -416,7 +422,7 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 
 			reqCtxCancel() // Release resources and signal context timeout to stop
 
-			return fmt.Errorf("Error in http request '%s': %v", smurl, rsperr)
+			return fmt.Errorf("Error in http request '%s': %v", logURL, logger.Truncate(rsperr.Error()))
 		}
 
 		body, bderr := io.ReadAll(rsp.Body)
@@ -427,21 +433,21 @@ func (b *HSMv2) FillComponentEndpointData(hd map[string]*HsmData) error {
 
 		if bderr != nil {
 			return fmt.Errorf("Error reading response body for '%s': %v",
-				smurl, bderr)
+				logURL, bderr)
 		}
 
 		if rsp.StatusCode != http.StatusOK {
-			return fmt.Errorf("Error in http request '%s': unexpected status code %d", smurl, rsp.StatusCode)
+			return fmt.Errorf("Error in http request '%s': unexpected status code %d", logURL, rsp.StatusCode)
 		}
 
 		var jdata sm.ComponentEndpointArray
 		bderr = json.Unmarshal(body, &jdata)
 		if bderr != nil {
 			return fmt.Errorf("Error unmarshalling response body for '%s': %v",
-				smurl, bderr)
+				logURL, bderr)
 		}
 		if jdata.ComponentEndpoints == nil {
-			return fmt.Errorf("Invalid response body for '%s': ComponentEndpoints must be an array", smurl)
+			return fmt.Errorf("Invalid response body for '%s': ComponentEndpoints must be an array", logURL)
 		}
 
 		//Update the data from HSM into the HSM data map

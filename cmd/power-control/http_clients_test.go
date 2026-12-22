@@ -60,7 +60,7 @@ func writeTestCABundle(t *testing.T, chain string) string {
 func newTestHTTPClients(t *testing.T, caURI string, tokenSource oauth2.TokenSource) (*hms_certs.HTTPClientPair, *hms_certs.HTTPClientPair, *taskrun.TRSHTTPLocal) {
 	t.Helper()
 	tloc := &taskrun.TRSHTTPLocal{Logger: logrus.New()}
-	rfClient, smdClient, err := initHTTPClients(caURI, tloc, tokenSource)
+	rfClient, smdClient, err := initHTTPClients(caURI, tloc, tokenSource, logrus.New())
 	require.NoError(t, err)
 	t.Cleanup(rfClient.CloseIdleConnections)
 	t.Cleanup(smdClient.CloseIdleConnections)
@@ -157,7 +157,7 @@ func TestHTTPClientsRejectInvalidCA(t *testing.T) {
 				require.NoError(t, os.WriteFile(path, []byte(tc.contents), 0600))
 			}
 			tloc := &taskrun.TRSHTTPLocal{Logger: logrus.New()}
-			rfClient, smdClient, err := initHTTPClients(path, tloc, nil)
+			rfClient, smdClient, err := initHTTPClients(path, tloc, nil, logrus.New())
 			require.ErrorContains(t, err, "PCS_CA_URI")
 			require.Nil(t, rfClient)
 			require.Nil(t, smdClient)
