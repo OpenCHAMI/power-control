@@ -426,6 +426,10 @@ func createClient(task *HttpTask, tloc *TRSHTTPLocal, clientType string) (client
 	// Create the httpretryable client and start configuring it
 	client = retryablehttp.NewClient()
 
+	// Per-request logging is too noisy across many BMCs. Failures are returned
+	// to the caller in the task's Err.
+	client.Logger = nil
+
 	client.HTTPClient.Transport = retryabletr
 
 	// We could set a global http timeout for all users of the client but
@@ -491,24 +495,8 @@ func ExecuteTask(tloc *TRSHTTPLocal, tct taskChannelTuple) {
 
 		cpack.insecure = createClient(tct.task, tloc, "insecure")
 
-		// Do not use leveled logging for now.  See explanation further
-		// up in the source code.  Instead, use standard logger set at
-		// error level to avoid excessive logging
-		//
-		//httpLogger := logrus.New()
-		//httpLogger.SetLevel(tloc.Logger.GetLevel())
-		//retryablehttpLogger := retryablehttp.LeveledLogger(&leveledLogrus{httpLogger})
-		//cpack.insecure.Logger = retryablehttpLogger
-
-		httpLogger := logrus.New()
-		httpLogger.SetLevel(logrus.ErrorLevel)
-		cpack.insecure.Logger = httpLogger
-
 		if tloc.CACertPool != nil {
 			cpack.secure = createClient(tct.task, tloc, "secure")
-
-			//cpack.secure.Logger = retryablehttpLogger
-			cpack.secure.Logger = httpLogger
 		}
 
 		tloc.clientMap[tct.task.CPolicy] = cpack
