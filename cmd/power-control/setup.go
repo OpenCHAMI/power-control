@@ -22,6 +22,7 @@ import (
 	"github.com/openchami/power-control/v2/internal/auth"
 	"github.com/openchami/power-control/v2/internal/credstore"
 	"github.com/openchami/power-control/v2/internal/domain"
+	"github.com/openchami/power-control/v2/internal/endpoint"
 	"github.com/openchami/power-control/v2/internal/hsm"
 	"github.com/openchami/power-control/v2/internal/storage"
 	"github.com/openchami/power-control/v2/internal/taskrun"
@@ -231,6 +232,13 @@ func buildServices(
 	maxIdleConns := parseEnvInt("PCS_MAX_IDLE_CONNS", 4000, log)
 	maxIdleConnsPerHost := parseEnvInt("PCS_MAX_IDLE_CONNS_PER_HOST", 4, log) // 4000 / 4 = 4 open conns for each of 1000 BMCs
 
+	scheme := endpoint.HTTPS
+	if pcs.disableHardwareHTTPS {
+		scheme = endpoint.HTTP
+		log.Warn("HTTPS is disabled for hardware endpoints; using HTTP")
+	}
+	urlBuilder := endpoint.NewURLBuilder(scheme)
+
 	transitions, err := domain.NewTransitionService(domain.TransitionConfig{
 		BaseTRSTask:     baseTRSTask,
 		TaskRunner:      tlocRF,
@@ -242,6 +250,7 @@ func buildServices(
 		ExpireTimeMins:  pcs.expireTimeMins,
 		PodName:         podName,
 		Logger:          log.WithField("component", "transitions"),
+		URLBuilder:      urlBuilder,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create transition service: %w", err)
@@ -258,6 +267,7 @@ func buildServices(
 		ExpireTimeMins:  pcs.expireTimeMins,
 		PodName:         podName,
 		Logger:          log.WithField("component", "power-cap"),
+		URLBuilder:      urlBuilder,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create power-cap service: %w", err)
@@ -282,6 +292,7 @@ func buildServices(
 			InsecureSkipVerify: pcs.jawsInsecureSkipVerify,
 			CAURI:              caURI,
 		},
+		URLBuilder: urlBuilder,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create power-status monitor: %w", err)
